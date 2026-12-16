@@ -1,0 +1,158 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -83,6 +83,128 @@
+ 	return v;
+ }
+ 
++/*
++ * 2030: power the USB30_PRIM GDSC and the GCC USB clocks from the kernel.
++ * After a normal reboot (fastboot flash boot + reboot, no ABL fastboot USB
++ * session) these are off and the probe below returns before DWC3 is read.
++ * Opt-in with boot-arg sweetusbpower=1 (needs sweetusb>=2). Register layout
++ * from Linux gcc-sm7150.c / gdsc.c:
++ *   - vote GPLL0 (the shared 600 MHz FABIA PLL) on
++ *   - enable usb30_prim_gdsc (clear SW_COLLAPSE; qcom,poll-cfg-gdscr polls
++ *     CFG_GDSCR bit 16, the legacy path reads GDSCR bit 31)
++ *   - force-enable and program the master RCG (GPLL0/9 = 66.67 MHz, the
++ *     DT qcom,core-clk-rate-hs) and the mock UTMI RCG (GPLL0/10 = 60 MHz)
++ *   - enable the seven USB GCC branches (CBCR bit 0, poll CLK_OFF/FSM)
++ * The QUSB2 PHY stays with sweetusbfix=1 (clear PWR_CTRL1.POWER_DOWN, wait
++ * for PLL lock), which sweet_usb_gadget_start() runs before the reset.
++ */
++#define GCC_GPLL0_ENABLE     0x52000
++#define GCC_USB_MASTER_RCG   0x0f01c
++#define GCC_USB_UTMI_RCG     0x0f034
++#define GCC_GDSC_CFG         0x4
++#define GDSC_POWER_UP        (1u << 16)
++
++static void
++sweet_usb_branch_on(vm_offset_t gcc, uint32_t off, const char *name)
++{
++	uint32_t v = usb_rd(gcc, off), i;
++
++	if (!(v & CBCR_CLK_OFF) || ((v >> 28) & 7u) == 2) {
++		printf("SWEET USB POWER: %s already on CBCR %#x\n", name, v);
++		return;
++	}
++	*(volatile uint32_t *)(gcc + off) = v | 1u;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (i = 0; i < 1000; i++) {
++		v = usb_rd(gcc, off);
++		if (!(v & CBCR_CLK_OFF) || ((v >> 28) & 7u) == 2) {
++			printf("SWEET USB POWER: %s on CBCR %#x after %u us\n", name, v, i);
++			return;
++		}
++		delay(1);
++	}
++	printf("SWEET USB POWER: %s still off CBCR %#x\n", name, v);
++}
++
++static void
++sweet_usb_rcg_write(vm_offset_t gcc, uint32_t cmd, const char *name, uint32_t cfg)
++{
++	uint32_t v, i;
++
++	/* Force the root on while changing CFG, like clk_rcg2_shared. */
++	v = usb_rd(gcc, cmd);
++	*(volatile uint32_t *)(gcc + cmd) = v | 2u;      /* CMD_ROOT_EN */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (i = 0; i < 500; i++) {
++		if (!(usb_rd(gcc, cmd) & (1u << 31)))        /* ROOT_OFF clear */
++			break;
++		delay(1);
++	}
++	/* Integer divider only: M = N = D = 0, CFG mode bits cleared. */
++	*(volatile uint32_t *)(gcc + cmd + 8) = 0;
++	*(volatile uint32_t *)(gcc + cmd + 12) = 0;
++	*(volatile uint32_t *)(gcc + cmd + 16) = 0;
++	*(volatile uint32_t *)(gcc + cmd + 4) = cfg & ~(3u << 12);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(gcc + cmd) = usb_rd(gcc, cmd) | 1u;  /* CMD_UPDATE */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (i = 0; i < 500; i++) {
++		v = usb_rd(gcc, cmd);
++		if (!(v & 1u))
++			break;
++		delay(1);
++	}
++	*(volatile uint32_t *)(gcc + cmd) = usb_rd(gcc, cmd) & ~2u; /* clear ROOT_EN */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("SWEET USB POWER: RCG %s @%#x CFG %#x CMD %#x (%s)\n", name, cmd,
++	    usb_rd(gcc, cmd + 4), usb_rd(gcc, cmd), i < 500 ? "updated" : "UPDATE stuck");
++}
++
++static void
++sweet_usb_power_on(vm_offset_t gcc, uint32_t gdscr)
++{
++	uint32_t v, i;
++
++	/* GPLL0 is the shared 600 MHz FABIA PLL all USB RCG sources divide. */
++	v = usb_rd(gcc, GCC_GPLL0_ENABLE);
++	if (!(v & 1u)) {
++		*(volatile uint32_t *)(gcc + GCC_GPLL0_ENABLE) = v | 1u;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay(10);
++	}
++	printf("SWEET USB POWER: GPLL0 vote %#x -> %#x\n", v, usb_rd(gcc, GCC_GPLL0_ENABLE));
++
++	if (!(gdscr & (1u << 31))) {
++		/* gdsc_init: HW_CONTROL = 0, SW_OVERRIDE = 0, waits 2 / 8 / 8 (live DT 8). */
++		uint32_t c = gdscr;
++		c &= ~((1u << 1) | (1u << 2));
++		c = (c & ~((0xfu << 20) | (0xfu << 16) | (0xfu << 12))) |
++		    (2u << 20) | (8u << 16) | (8u << 12);
++		*(volatile uint32_t *)(gcc + GCC_USB30_PRIM_GDSCR) = c & ~1u;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay(2);
++		for (i = 0; i < 2000; i++) {
++			uint32_t g = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
++			uint32_t b = usb_rd(gcc, GCC_USB30_PRIM_GDSCR + GCC_GDSC_CFG);
++			if ((g & (1u << 31)) || (b & GDSC_POWER_UP))
++				break;
++			delay(1);
++		}
++		printf("SWEET USB POWER: GDSC after %u us: GDSCR %#x CFG_GDSCR %#x\n", i,
++		    usb_rd(gcc, GCC_USB30_PRIM_GDSCR),
++		    usb_rd(gcc, GCC_USB30_PRIM_GDSCR + GCC_GDSC_CFG));
++	}
++
++	/* CFG = pre_div | (src << 8); F(hz, src, div, 0, 0) pre_div = 2*div - 1.
++	 * master: src 1 (GPLL0_OUT_MAIN), div 9 -> 600/9 = 66.67 MHz.
++	 * utmi:   src 1 (GPLL0_OUT_MAIN), div 10 -> 600/10 = 60 MHz. */
++	sweet_usb_rcg_write(gcc, GCC_USB_MASTER_RCG, "master", (2u * 9u - 1u) | (1u << 8));
++	sweet_usb_rcg_write(gcc, GCC_USB_UTMI_RCG, "utmi", (2u * 10u - 1u) | (1u << 8));
++
++	for (unsigned n = 0; n < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); n++)
++		sweet_usb_branch_on(gcc, usb_cbcr[n].off, usb_cbcr[n].name);
++}
++
+ void
+ sweet_usb_probe(void)
+ {
+@@ -107,8 +229,25 @@
+ 		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+ 	}
++	int usbpower = 0;
++	PE_parse_boot_argn("sweetusbpower", &usbpower, sizeof(usbpower));
++	if (usbpower && enabled >= 2 &&
++	    (!(gdscr & (1u << 31)) || (cbcr[0] & CBCR_CLK_OFF) || (cbcr[3] & CBCR_CLK_OFF))) {
++		printf("SWEET USB POWER: off after ABL (GDSCR %#x master %#x cfg-noc %#x); powering on\n",
++		    gdscr, cbcr[0], cbcr[3]);
++		sweet_usb_power_on(gcc, gdscr);
++		gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
++		for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
++			cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
++			printf("SWEET USB POWER: after clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
++			    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
++		}
++	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+-	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++	bool gdsc_on = !!(gdscr & (1u << 31));
++	if (usbpower && enabled >= 2 && !gdsc_on)
++		gdsc_on = !!(usb_rd(gcc, GCC_USB30_PRIM_GDSCR + GCC_GDSC_CFG) & GDSC_POWER_UP);
++	clocks_on = gdsc_on && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
+ 		return;
