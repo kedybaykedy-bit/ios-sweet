@@ -1,0 +1,115 @@
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index c388461..e9bbeaf 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -303,7 +303,8 @@ bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDicti
+  if(!error)error=core_->attachTimer(&backend.timer);
+  if(!error)error=core_->attachStatus(&backend.status);
+  if(!error)error=core_->attachDeviceInfo(&info_);
+- if(error) {if(core_->close()!=kIOReturnSuccess)backend.lost=true;return false;}
++ /* 2035: a failed mount of an extra slot is not a lost GPU; only backboardd (slot 0) losing its client is fatal. */
++ if(error) {if(core_->close()!=kIOReturnSuccess && !slot)backend.lost=true;return false;}
+  mounted_=true;return true;
+ }
+ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+@@ -572,7 +573,9 @@ IOReturn AGXDeviceUserClient::clientClose()
+  IOReturn error=mounted_?quiesce():kIOReturnSuccess;
+  if(!error && mounted_)error=core_->releaseAll(&backend.clock,1000000);
+  if(error) {
+-  backend.lost=true;
++  /* 2035: an extra client that cannot drain (iconservicesagent) must not mark the whole GPU lost:
++   * backboardd keeps rendering; the slot stays occupied because its resources are retained here. */
++  if(!slot_)backend.lost=true;
+   char why[64];snprintf(why,sizeof why,"client close %#x slot=%u",error,slot_);
+   sweet_native_adreno_fault_report(why);
+   // Keep uncertain GPU resources and their bookkeeping alive for this boot.
+@@ -591,7 +594,7 @@ void AGXDeviceUserClient::free()
+   if(mounted_) {
+    // Partial open/start failure: no GPU job was submitted, but do not discard
+    // an object that still owns resources on a failed close.
+-   if(core_->close()!=kIOReturnSuccess) {backend.lost=true;core_=nullptr;}
++   if(core_->close()!=kIOReturnSuccess) {if(!slot_)backend.lost=true;core_=nullptr;}
+   }
+   if(core_) {delete core_;core_=nullptr;}
+  }
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
+index 1cfe0bf..3ffca01 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
+@@ -7,7 +7,7 @@
+ /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
+  * and IB_SIZE in dwords (bits 0..19), exactly as the pinned adreno_pm4.xml
+  * domain states and Linux msm_gem_submit.c converts the userspace byte size. */
+-enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxJobs=8,
++enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxJobs=32,
+     SubmitMaxBuffers=16,SubmitMaxIbBytes=0xfffffu*4u,
+     SubmitAuditBytes=256u*1024u};   /* IB bytes the write-combine audit compares per submission */
+ extern "C" {volatile uint32_t native_adreno_coherence[8];}
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
+index 6cc87ea..e8502ef 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
+@@ -41,7 +41,7 @@ class NativeAdrenoSubmit final {
+         NativeAdrenoSubmitResource *resources=nullptr;
+         uint32_t queue=0;
+         bool active=false;
+-    } jobs_[8];
++    } jobs_[32];   /* 2035: 8 slots filled under animation (slow-fence diagnostics showed 8 in flight) */
+     NativeAdrenoVm *vm_=nullptr;
+     NativeAdrenoRing *ring_=nullptr;
+     NativeAdrenoSubmitStats stats_{};
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
+index 6bad787..406da63 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
+@@ -65,8 +65,6 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
+     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
+     next_handle_=1;open_=true;
+     queues_[0]={0,true};
+-    /* Each client is a new GPU context for the CP: its first submission clears the BR/BV synchronization state. */
+-    ring_->requestContextReset();
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoUserClient::setScope(uint32_t queue_base,uint64_t window_start,uint64_t window_bytes)
+@@ -75,18 +73,24 @@ IOReturn NativeAdrenoUserClient::setScope(uint32_t queue_base,uint64_t window_st
+     if(queue_base%NativeAdrenoAbiMaxQueues || queue_base>UINT32_MAX-NativeAdrenoAbiMaxQueues || (window_start&4095) || (window_bytes&4095) ||
+         (window_bytes && (window_start+window_bytes<window_start || window_start+window_bytes>(UINT64_C(1)<<input_bits_))))
+         return kIOReturnBadArgument;
+-    if(liveObjects() || submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues) ||
+-        submit_->rangeOutstanding(queue_base,NativeAdrenoAbiMaxQueues))return kIOReturnBusy;
+-    queue_base_=queue_base;window_start_=window_start;window_bytes_=window_bytes;window_peak_=0;
++    /* 2035: queue_base_ is zero before the first setScope(); checking range 0 there tested backboardd's
++     * outstanding jobs and made every extra-client mount fail (then close() failed the same way and the
++     * backend was marked lost for good). Only check our old range if we actually own one. */
++    if(scoped_ && (liveObjects() || submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues)))return kIOReturnBusy;
++    if(submit_->rangeOutstanding(queue_base,NativeAdrenoAbiMaxQueues))return kIOReturnBusy;
++    queue_base_=queue_base;window_start_=window_start;window_bytes_=window_bytes;window_peak_=0;scoped_=true;
++    /* 2035: only the compositor's context reset belongs on this shared ring; an extra client (iconservicesagent)
++     * reopening must not inject a context reset while backboardd has work executing. */
++    if(queue_base==0)ring_->requestContextReset();
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoUserClient::close()
+ {
+     if(!open_)return kIOReturnNotReady;
+-    if(liveObjects() || submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues))return kIOReturnBusy;
++    if(liveObjects() || (scoped_ && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues)))return kIOReturnBusy;
+     for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(queues_[i].active)return kIOReturnBusy;
+     IODelete(entries_,Entry,entry_count_);entry_count_=0;
+-    queue_base_=0;window_start_=window_bytes_=window_peak_=0;
++    queue_base_=0;window_start_=window_bytes_=window_peak_=0;scoped_=false;
+     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
+     return kIOReturnSuccess;
+ }
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
+index a936002..91f88ea 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
+@@ -43,6 +43,7 @@ class NativeAdrenoUserClient final {
+     /* Scope on the shared ring and GPU space: this client's queues are the submit object's queues [queue_base_, +MaxQueues), and with a
+      * window (window_bytes_ nonzero) every mapping must lie inside [window_start_, +window_bytes_), which GetDeviceInfo reports as the VA. */
+     uint32_t queue_base_=0;
++    bool scoped_=false;   /* 2035: setScope() succeeded; queue_base_ is ours (0 is backboardd's range otherwise) */
+     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
+     uint64_t next_handle_=1;
+     bool open_=false;
