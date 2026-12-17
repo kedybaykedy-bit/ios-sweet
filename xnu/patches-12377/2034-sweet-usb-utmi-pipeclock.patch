@@ -1,0 +1,61 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1382,12 +1382,16 @@
+ 	ud_net_start();
+ 
+ 	/*
+-	 * SDM845: the DWC3 is USB3-capable and clocks its PIPE side (and RAM)
+-	 * from the QMP SuperSpeed PHY, which nobody started. Run the PIPE side
+-	 * from the QUSB2 UTMI clock instead, as Linux dwc3_qcom_select_utmi_clk()
+-	 * does for "qcom,select-utmi-as-pipe-clk" (QSCRATCH_GENERAL_CFG).
++	 * 2034: sweet's DWC3 (3.20a) is also USB3-capable; its PIPE side clocks
++	 * from the (absent) QMP SuperSpeed PHY, so the PIPE/RAM side must be run
++	 * from the QUSB2 UTMI clock as Linux dwc3_qcom_select_utmi_clk() does for
++	 * "qcom,select-utmi-as-pipe-clk" (QSCRATCH_GENERAL_CFG). Previously only
++	 * beryllium did this; ABL's fastboot session had configured sweet's
++	 * QSCRATCH, and a normal boot resets it, so endpoint commands (SETEPCONFIG
++	 * writing endpoint context RAM) hang. Apply on every board, and force the
++	 * VBUS/session override early like dwc3-qcom does for peripheral mode.
+ 	 */
+-	if (sweet_board_beryllium()) {
++	{
+ 		vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
+ 		if (qs != 0) {
+ 			volatile uint32_t *cfg = (volatile uint32_t *)(qs + 0x08);
+@@ -1401,7 +1405,14 @@
+ 			*cfg = *cfg & ~(1u << 8);
+ 			__asm__ volatile ("dsb sy" ::: "memory");
+ 			delay(1000);
+-			printf("SWEET USB: UTMI clock as PIPE clock, GENERAL_CFG 0x%08x -> 0x%08x\n", before, *cfg);
++			uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
++			printf("SWEET USB: UTMI clock as PIPE clock, GENERAL_CFG 0x%08x -> 0x%08x HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
++			    before, *cfg, hs, ss);
++			*(volatile uint32_t *)(qs + QSCRATCH_HS_PHY_CTRL) = hs | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
++			*(volatile uint32_t *)(qs + QSCRATCH_SS_PHY_CTRL) = ss | LANE0_PWR_PRESENT;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			printf("SWEET USB: VBUS override early: HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
++			    usb_rd(qs, QSCRATCH_HS_PHY_CTRL), usb_rd(qs, QSCRATCH_SS_PHY_CTRL));
+ 		}
+ 	}
+ 
+@@ -1461,6 +1472,19 @@
+ 	dwc_wr(GCTL, gctl_abl & ~(3u << 6));
+ 	printf("SWEET USB: GCTL before reset 0x%08x, after 0x%08x, now 0x%08x; GUSB3PIPECTL 0x%08x GUSB2PHYCFG 0x%08x GUCTL 0x%08x GSTS 0x%08x\n",
+ 	    gctl_abl, gctl_rst, dwc_rd(GCTL), dwc_rd(0xc2c0), dwc_rd(0xc200), dwc_rd(0xc12c), dwc_rd(0xc118));
++	int gctlkg = 0;
++	PE_parse_boot_argn("sweetusbgctlclkgate", &gctlkg, sizeof(gctlkg));
++	if (gctlkg) {
++		dwc_wr(GCTL, dwc_rd(GCTL) | 1u);            /* DSBLCLKGTNG */
++		printf("SWEET USB: GCTL DSBLCLKGTNG on -> 0x%08x\n", dwc_rd(GCTL));
++	}
++	int guctl2 = 0;
++	PE_parse_boot_argn("sweetusbguctl2", &guctl2, sizeof(guctl2));
++	if (guctl2) {
++		dwc_wr(0xc19c, dwc_rd(0xc19c) | (1u << 14));  /* GUCTL2.RST_ACTBITLATER */
++		dwc_wr(0xc11c, dwc_rd(0xc11c) | (1u << 24) | (1u << 31)); /* GUCTL1 DEV_L1_EXIT_BY_HW | DEV_DECOUPLE_L1L2_EVT */
++		printf("SWEET USB: GUCTL2 0x%08x GUCTL1 0x%08x\n", dwc_rd(0xc19c), dwc_rd(0xc11c));
++	}
+ 
+ 	if (fix & 4) {
+ 		/* mainline sdm845.dtsi quirks: parkmode-disable-ss, dis-u1/u2-entry, dis_u2_susphy, dis_enblslpm */
