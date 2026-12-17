@@ -218,6 +218,34 @@ def adapt_shader_bo_null_check(mesa):
    fd_bo_upload(v->bo, v->bin, 0, v->info.size);'''
     if text.count(old)!=1:raise SystemExit('ir3 upload_shader_variant context changed')
     p.write_text(text.replace(old,new))
+    # 2034: the same NULL deref exists in the ring BO heap: when fd_bo_new() for a new 32 KiB heap block fails
+    # (e.g. after the GPU fence wait already failed with EBUSY), heap->blocks[idx] is NULL and
+    # fd_bo_mark_for_dump() crashed backboardd at far=0x18 (PC +0x25a704) after the shader fix let it get here.
+    p=mesa/'src/freedreno/drm/freedreno_bo_heap.c';text=p.read_text()
+    old='''   if (!heap->blocks[idx]) {
+      heap->blocks[idx] = fd_bo_new(
+            heap->dev, FD_BO_HEAP_BLOCK_SIZE, heap->flags | _FD_BO_HINT_HEAP,
+            "heap-%x-block-%u", heap->flags, idx);
+      if (heap->flags == RING_FLAGS)
+         fd_bo_mark_for_dump(heap->blocks[idx]);
+   }
+'''
+    new='''   if (!heap->blocks[idx]) {
+      heap->blocks[idx] = fd_bo_new(
+            heap->dev, FD_BO_HEAP_BLOCK_SIZE, heap->flags | _FD_BO_HINT_HEAP,
+            "heap-%x-block-%u", heap->flags, idx);
+      if (!heap->blocks[idx]) {
+         /* Sweet: a failed heap block allocation must not crash here. */
+         simple_mtx_unlock(&heap->lock);
+         free(s);
+         return NULL;
+      }
+      if (heap->flags == RING_FLAGS)
+         fd_bo_mark_for_dump(heap->blocks[idx]);
+   }
+'''
+    if text.count(old)!=1:raise SystemExit('freedreno_bo_heap context changed')
+    p.write_text(text.replace(old,new))
 
 def adapt_tex_prefetch(mesa):
     # 26c: the FS pre-dispatch texture fetch reads 0 for glass_background_no_bleed's shape map (dock and Search-pill
