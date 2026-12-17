@@ -3,12 +3,16 @@ name: sweet-audio
 # The Actuator's samples go to /dev/sweet-haptic (xnu/patches/0160, sweethaptic=3).
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: runner label (macos-15 Intel queue is short)
+        default: macos-15-intel
   push:
     branches: [codex/adreno-power-audit]
     paths: [userspace/audio/**, .github/workflows/audio.yml]
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

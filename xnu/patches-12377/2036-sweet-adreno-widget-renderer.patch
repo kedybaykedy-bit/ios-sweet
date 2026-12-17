@@ -1,0 +1,13 @@
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -62,7 +62,9 @@ bool extra_client(const char *name)
+ {
+  static const char *const always[]={"AegirPoster"};
+- static const char *const picked[]={"iconservicesagent","SpringBoard","SBRendererService","LegacyPoster"};
++ /* 2036: bit 4 (sweetm2who=17) = WidgetRenderer_Default; first 16 chars cover the
++  * truncated p_comm as well as the full name in the refusal trace. */
++ static const char *const picked[]={"iconservicesagent","SpringBoard","SBRendererService","LegacyPoster","WidgetRenderer_Default"};
+  for(const char *n:always)if(!strncmp(name,n,16))return true;
+  int who=1;PE_parse_boot_argn("sweetm2who",&who,sizeof(who));
+  for(unsigned i=0;i<sizeof(picked)/sizeof(picked[0]);++i)
