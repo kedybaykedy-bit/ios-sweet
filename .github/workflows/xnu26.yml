@@ -90,8 +90,20 @@ jobs:
           ls dxb/patches/26.0 | head -20
 
       - name: Deps
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: |
-          brew install jq gum bash cmake ninja
+          missing=""
+          command -v jq >/dev/null || missing="$missing jq"
+          command -v cmake >/dev/null || missing="$missing cmake"
+          command -v ninja >/dev/null || missing="$missing ninja"
+          command -v gum >/dev/null || missing="$missing gum"
+          bash -c 'exit 0' 2>/dev/null || missing="$missing bash"
+          case "$(bash --version | head -1)" in *"version 3."*) missing="$missing bash" ;; esac
+          echo "brew install:$missing"
+          [ -z "$missing" ] || brew install $missing
           # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes

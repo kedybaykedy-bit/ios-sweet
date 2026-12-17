@@ -10,8 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install native compiler build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: |
-          brew install bison flex ninja
+          brew list --versions bison >/dev/null || brew install bison
+          brew list --versions flex >/dev/null || brew install flex
+          brew list --versions ninja >/dev/null || brew install ninja
           echo "$(brew --prefix bison)/bin:$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
       - name: Build direct AIR and freedreno Metal bundle
         run: python3 tools/build-sweet-native-metal.py
