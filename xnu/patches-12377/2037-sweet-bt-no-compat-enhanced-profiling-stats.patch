@@ -1,0 +1,16 @@
+diff --git a/bsd/dev/sweet_bt_hci.c b/bsd/dev/sweet_bt_hci.c
+index 723442d..627b94b 100644
+--- a/bsd/dev/sweet_bt_hci.c
++++ b/bsd/dev/sweet_bt_hci.c
+@@ -374,7 +374,10 @@ bt_hci_compat(uint8_t *p, unsigned len)
+ 		    op, bt.compat_fixed);
+ 		return len;
+ 	}
+-	if (bt.compat && p[1] == 0x0e && len == 7 && op != 0 &&
++	/* 2037: 0xfdf0 (Broadcom EnhancedProfilingStats VSC, queried every 5 min) is NOT rewritten:
++	 * its bluetoothd parser reads ~155 bytes, the compat pad is 16 and the assert aborts RxLoop.
++	 * Leave the controller's Unknown HCI Command status alone; the !status path logs and skips. */
++	if (bt.compat && p[1] == 0x0e && len == 7 && op != 0 && op != 0xfdf0 &&
+ 	    st == 0x01 && ((op >> 10) != 0x3f || bt.compat >= 2)) {
+ 		/*
+ 		 * Success instead of Unknown HCI Command (0x01), or Command Disallowed (0x0c) for LE Read
