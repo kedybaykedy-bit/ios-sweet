@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
 --- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
 +++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
-@@ -62,7 +62,9 @@ bool extra_client(const char *name)
+@@ -63,7 +63,9 @@
  {
   static const char *const always[]={"AegirPoster"};
 - static const char *const picked[]={"iconservicesagent","SpringBoard","SBRendererService","LegacyPoster"};
@@ -11,3 +11,4 @@ diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/Swe
   for(const char *n:always)if(!strncmp(name,n,16))return true;
   int who=1;PE_parse_boot_argn("sweetm2who",&who,sizeof(who));
   for(unsigned i=0;i<sizeof(picked)/sizeof(picked[0]);++i)
+   if((who&(1<<i)) && !strncmp(name,picked[i],16))return true;
