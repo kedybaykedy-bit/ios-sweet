@@ -101,16 +101,7 @@ jobs:
             tar -xzf /tmp/gum.tar.gz -C /tmp gum_2.0.2_Darwin_x86_64/gum
             sudo install -m 755 /tmp/gum_2.0.2_Darwin_x86_64/gum /usr/local/bin/gum
           fi
-          if bash --version | head -1 | grep -q 'version 3\.'; then
-            echo "building bash 5.2 from source"
-            curl -fsSL --connect-timeout 20 --max-time 180 -o /tmp/bash.tar.gz https://github.com/bminor/bash/archive/refs/tags/bash-5.2.tar.gz || \
-              curl -fsSL --connect-timeout 20 --max-time 180 -o /tmp/bash.tar.gz https://ftp.gnu.org/gnu/bash/bash-5.2.tar.gz
-            mkdir -p /tmp/bashsrc && tar -xzf /tmp/bash.tar.gz -C /tmp/bashsrc --strip-components=1
-            (cd /tmp/bashsrc && ./configure --prefix=/usr/local --without-bash-malloc >/dev/null && make -j4 >/dev/null && sudo make install >/dev/null)
-            echo "/usr/local/bin" >> "$GITHUB_PATH"
-            hash -r
-            /usr/local/bin/bash --version | head -1
-          fi
+          # build.sh does not check or need bash 4 features (no associative arrays/mapfile/nameref); system bash 3.2 is fine.
           jq --version; cmake --version | head -1; ninja --version; gum --version
           # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
