@@ -1,0 +1,35 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1470,17 +1470,24 @@
+ 		printf("SWEET USB FIX: GUCTL1 0x%08x DCTL 0x%08x GUSB2PHYCFG 0x%08x\n",
+ 		    dwc_rd(0xc11c), dwc_rd(DCTL), dwc_rd(GUSB2PHYCFG_REG));
+ 	}
+-	if (sweet_board_beryllium()) {
+-		/*
+-		 * DWC3 >= 2.90a used at high speed only: Linux dwc3_core_init sets
+-		 * GUCTL1.DEV_FORCE_20_CLK_FOR_30_CLK so the USB3 logic runs from the
+-		 * USB2 clock. Without it (and without the QMP PHY's PIPE clock) the
+-		 * endpoint commands never complete (boots 0084-0091).
+-		 */
++	/*
++	 * 2033: DWC3 >= 2.90a used at high speed only: Linux dwc3_core_init sets
++	 * GUCTL1.DEV_FORCE_20_CLK_FOR_30_CLK (bit 26) so the USB3 logic runs from
++	 * the USB2 clock. Without it (and without the QMP PHY's PIPE clock) the
++	 * endpoint commands never complete (beryllium boots 0084-0091).
++	 * On sweet the bit was left set only by ABL's fastboot session; after a
++	 * normal boot (flash boot + reboot) the core comes out of reset with
++	 * GUCTL1 0x000e0002 (bit 26 clear) and SETEPCONFIG times out. sweet is
++	 * USB2-only high speed (GSNPSID 0x5533320a = DWC3 3.20a), so apply it on
++	 * every board.
++	 */
++	{
+ 		uint32_t guctl1 = dwc_rd(0xc11c);
+ 		dwc_wr(0xc11c, guctl1 | (1u << 26));
+ 		printf("SWEET USB: GUCTL1 0x%08x -> 0x%08x (force 2.0 clock for 3.0 logic)\n",
+ 		    guctl1, dwc_rd(0xc11c));
++	}
++	if (sweet_board_beryllium()) {
+ 		/* apps_smmu stream 0x740: the first DMA would fault and reset the SoC */
+ 		int se = sweet_smmu_map_sid(0x740);
+ 		printf("SWEET USB: apps_smmu sid 0x740 -> %d\n", se);
