@@ -691,18 +691,27 @@ int submit(drm_msm_gem_submit *s) {
         !s->nr_bos || s->nr_bos>NativeAdrenoAbiMaxResources ||
         !s->nr_cmds || s->nr_cmds>4096 || !state.next) return EINVAL;
     if(s->queueid && std::find(std::begin(state.queues),std::end(state.queues),s->queueid)==std::end(state.queues))return EINVAL;
-    auto req=new(std::nothrow) NativeAdrenoAbiSubmitResources{};
-    if(!req)return ENOMEM;
+    /* 2035: submit runs under the single transport Lock and can be called ~400 times/s during a
+     * CoreAnimation swipe. Reuse the 16 KB request and a fixed IB array instead of new/delete and
+     * std::vector allocation per submit; duplicate handles use a stamp table instead of O(n^2). */
+    static NativeAdrenoAbiSubmitResources req_storage;
+    NativeAdrenoAbiSubmitResources *req=&req_storage;
+    memset(req,0,sizeof *req);
     auto bos=(drm_msm_gem_submit_bo *)(uintptr_t)s->bos;
     auto cmds=(drm_msm_gem_submit_cmd *)(uintptr_t)s->cmds;
-    std::vector<NativeAdrenoAbiSubmitBuffer> ibs;
+    static NativeAdrenoAbiSubmitBuffer ibs[4096];
+    size_t nibs=0;
+    static uint32_t seen_stamp[MaxBO+1];
+    static uint32_t stamp=0;
+    if(!++stamp) { memset(seen_stamp,0,sizeof seen_stamp); stamp=1; }
     req->resource_count=s->nr_bos;req->commands.queue=s->queueid;
     int e=0;
     for(unsigned i=0;i<s->nr_bos && !e;++i) {
+        if(bos[i].handle>MaxBO || seen_stamp[bos[i].handle]==stamp) {e=EINVAL;break;}
         Buffer *b=buffer(bos[i].handle);
         uint32_t access=bos[i].flags&(MSM_SUBMIT_BO_READ|MSM_SUBMIT_BO_WRITE);
         if(!b || b->closing || !access || (bos[i].flags&~MSM_SUBMIT_BO_FLAGS)) {e=EINVAL;break;}
-        for(unsigned j=0;j<i;++j)if(bos[j].handle==bos[i].handle)e=EINVAL;
+        seen_stamp[bos[i].handle]=stamp;
         req->resources[i]={b->kernel,access,0};bos[i].presumed=b->iova;
     }
     // Validate the complete list before sending its first 16-IB chunk.
@@ -713,12 +722,13 @@ int submit(drm_msm_gem_submit *s) {
         auto b=buffer(bos[c.submit_idx].handle);
         if(!b || !(bos[c.submit_idx].flags&MSM_SUBMIT_BO_READ) ||
            c.submit_offset>b->size || c.size>b->size-c.submit_offset) {e=EINVAL;break;}
-        if(c.type==MSM_SUBMIT_CMD_BUF || c.type==MSM_SUBMIT_CMD_CTX_RESTORE_BUF)
-            ibs.push_back({b->kernel,b->iova+c.submit_offset,c.size});
-        else if(c.type!=MSM_SUBMIT_CMD_IB_TARGET_BUF)e=ENOTSUP;
+        if(c.type==MSM_SUBMIT_CMD_BUF || c.type==MSM_SUBMIT_CMD_CTX_RESTORE_BUF) {
+            if(nibs>=4096) {e=EINVAL;break;}
+            ibs[nibs++]={b->kernel,b->iova+c.submit_offset,c.size};
+        } else if(c.type!=MSM_SUBMIT_CMD_IB_TARGET_BUF)e=ENOTSUP;
     }
-    if(ibs.empty()&&!e)e=EINVAL;
-    timings.ibs+=ibs.size();
+    if(nibs==0&&!e)e=EINVAL;
+    timings.ibs+=nibs;
     for(unsigned i=0;i<s->nr_bos && !e;++i) {
         Buffer *b=buffer(bos[i].handle);
         if(b->shadow_src)e=shadow_refill(*b);
@@ -734,36 +744,56 @@ int submit(drm_msm_gem_submit *s) {
     // is skipped and nothing waits. Its stale lines are dropped when its last
     // use retires (retire_dirty), on CPU access (CPU_PREP) or by the kernel's
     // present acquire. Cleaning a surface the GPU is only reading is harmless.
-    auto writing=[](const Buffer &b) {
-        for(auto &alias:state.buffers)
-            if(alias.kernel && alias.surface_id==b.surface_id && alias.gpu_dirty && alias.last>state.completed)return true;
-        return false;
-    };
     bool publish=false;
     if(!e)for(unsigned i=0;i<s->nr_bos;++i) {
         Buffer *b=buffer(bos[i].handle);
         publish |= b->surface && (!state.command_active || !b->imported_published);
     }
     if(!e && publish && state.strict_publish && !state.fences.empty())e=wait(state.fences.back().kernel,WaitNS);
-    if(!e)for(unsigned i=0;i<s->nr_bos;++i) {
-        Buffer *b=buffer(bos[i].handle);
-        if(!b->surface || (state.command_active && b->imported_published))continue;
-        if(state.strict_publish || !writing(*b)) {
-            const uint32_t seed=IOSurfaceGetSeed(b->surface);
-            if(state.always_clean || !b->clean_valid || b->clean_seed!=seed){cache_clean_invalidate(*b);++state.cleans;}
-            else ++state.clean_skips;
-            b->clean_seed=seed;b->clean_valid=true;
+    if(!e && publish) {
+        /* 2035: gather the distinct surface ids in this submit, then scan state.buffers ONCE for dirty
+         * in-flight aliases (was O(nr_bos * 4096) through the writing() lambda), and mark aliases in one
+         * final pass. */
+        uint32_t ids[NativeAdrenoAbiMaxResources];
+        bool dirty_inflight[NativeAdrenoAbiMaxResources];
+        unsigned nids=0;
+        for(unsigned i=0;i<s->nr_bos;++i) {
+            Buffer *b=buffer(bos[i].handle);
+            if(!b->surface)continue;
+            bool have=false;
+            for(unsigned k=0;k<nids;++k)if(ids[k]==b->surface_id){have=true;break;}
+            if(!have && nids<NativeAdrenoAbiMaxResources){ids[nids]=b->surface_id;dirty_inflight[nids]=false;++nids;}
         }
-        if(state.command_active)for(auto &alias:state.buffers)
-            if(alias.kernel && alias.surface_id==b->surface_id)alias.imported_published=true;
+        for(unsigned j=0;j<MaxBO;++j) {
+            Buffer &a=state.buffers[j];
+            if(!a.kernel || !a.surface || !a.gpu_dirty || a.last<=state.completed)continue;
+            for(unsigned k=0;k<nids;++k)if(ids[k]==a.surface_id){dirty_inflight[k]=true;break;}
+        }
+        for(unsigned i=0;i<s->nr_bos;++i) {
+            Buffer *b=buffer(bos[i].handle);
+            if(!b->surface || (state.command_active && b->imported_published))continue;
+            bool writing=false;
+            for(unsigned k=0;k<nids;++k)if(ids[k]==b->surface_id){writing=dirty_inflight[k];break;}
+            if(state.strict_publish || !writing) {
+                const uint32_t seed=IOSurfaceGetSeed(b->surface);
+                if(state.always_clean || !b->clean_valid || b->clean_seed!=seed){cache_clean_invalidate(*b);++state.cleans;}
+                else ++state.clean_skips;
+                b->clean_seed=seed;b->clean_valid=true;
+            }
+        }
+        if(state.command_active)for(unsigned j=0;j<MaxBO;++j) {
+            Buffer &a=state.buffers[j];
+            if(!a.kernel || !a.surface)continue;
+            for(unsigned k=0;k<nids;++k)if(ids[k]==a.surface_id){a.imported_published=true;break;}
+        }
     }
     // WC command and upload stores must reach the device even when the
     // submission contains no imported surfaces and hence no cache walk.
     __asm__ volatile("dsb sy" ::: "memory");
     uint64_t last=0;
-    for(size_t at=0;at<ibs.size() && !e;at+=NativeAdrenoAbiMaxBuffers) {
-        req->commands.buffer_count=std::min<size_t>(NativeAdrenoAbiMaxBuffers,ibs.size()-at);
-        std::copy_n(ibs.data()+at,req->commands.buffer_count,req->commands.buffers);
+    for(size_t at=0;at<nibs && !e;at+=NativeAdrenoAbiMaxBuffers) {
+        req->commands.buffer_count=std::min<size_t>(NativeAdrenoAbiMaxBuffers,nibs-at);
+        std::copy_n(ibs+at,req->commands.buffer_count,req->commands.buffers);
         NativeAdrenoAbiSubmitReply reply{};
         e=call(NativeAdrenoMethodSubmitResources,req,sizeof *req,&reply,sizeof reply);
         // Kernel job slots are full: retire the oldest outstanding job, not
@@ -795,7 +825,6 @@ int submit(drm_msm_gem_submit *s) {
             }
         }
     }
-    delete req;
     if(e) {
         // A partially submitted command buffer has an uncertain result. Preserve
         // its pages and refuse further work, rather than report a completed frame.
