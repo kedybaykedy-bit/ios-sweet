@@ -1,0 +1,112 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -444,8 +444,9 @@
+ 		}
+ 		delay(1);
+ 	}
+-	printf("SWEET USB: ep%u cmd 0x%x timeout, DEPCMD 0x%08x DSTS 0x%08x GSTS 0x%08x\n", ep, cmd & 0xf,
+-	    dwc_rd(DEPCMD(ep)), dwc_rd(DSTS), dwc_rd(0xc118));
++	printf("SWEET USB: ep%u cmd 0x%x timeout, DEPCMD 0x%08x DSTS 0x%08x GSTS 0x%08x DCTL 0x%08x GCTL 0x%08x GUSB2PHYCFG 0x%08x\n",
++	    ep, cmd & 0xf, dwc_rd(DEPCMD(ep)), dwc_rd(DSTS), dwc_rd(0xc118),
++	    dwc_rd(DCTL), dwc_rd(GCTL), dwc_rd(0xc200));
+ 	return -1;
+ }
+ 
+@@ -1255,6 +1256,18 @@
+ 	return fix == 1 ? 7 : (fix & 7);
+ }
+ 
++/*
++ * 2031: full QUSB2 PHY bring-up (sweetusbphyfull=1 with sweetusbfix bit 0).
++ * The old sweetusbfix=1 path only cleared PWR_CTRL1.POWER_DOWN, assuming
++ * ABL/another boot stage had programmed the PHY tuning registers. After a
++ * normal (non-fastboot) boot on sweet the PHY reports only PLL_STATUS 0x17
++ * and DWC3 SETEPCONFIG times out, so do what Linux phy-qcom-qusb2.c does:
++ * toggle GCC_QUSB2PHY_PRIM_BCR (0x26000), write the live DT
++ * qcom,qusb-phy-init-seq (qusb@88e2000: 18 eight-bit register/value pairs,
++ * replicated across the 32-bit word), then wait for core ready.
++ * qusb2-v2 reports core ready in PLL_STATUS (0x1a0) bit 0; the older
++ * PLL_LOCKED check used bit 5 (which clears on this PHY).
++ */
+ static void
+ sweet_usb_fix_phy(void)
+ {
+@@ -1263,21 +1276,59 @@
+ 		printf("SWEET USB FIX: QUSB2 map failed\n");
+ 		return;
+ 	}
++	int full = 0;
++	PE_parse_boot_argn("sweetusbphyfull", &full, sizeof(full));
+ 	/* The block replicates each 8-bit register across the 32-bit word. */
+ 	uint32_t pwr = usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, pll = usb_rd(phy, QUSB2_PLL_STATUS) & 0xff;
+-	printf("SWEET USB FIX: QUSB2 PWR_CTRL1 0x%02x PLL_STATUS 0x%02x before\n", pwr, pll);
+-	if (pwr & QUSB2_PWR_DOWN) {
++	printf("SWEET USB FIX: QUSB2 PWR_CTRL1 0x%02x PLL_STATUS 0x%02x before (full=%d)\n", pwr, pll, full);
++	if (full) {
++		vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
++		if (gcc != 0) {
++			uint32_t b = usb_rd(gcc, 0x26000);      /* GCC_QUSB2PHY_PRIM_BCR */
++			*(volatile uint32_t *)(gcc + 0x26000) = b | 1u;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			delay(100);
++			*(volatile uint32_t *)(gcc + 0x26000) = b & ~1u;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			delay(100);
++			printf("SWEET USB FIX: QUSB2PHY_PRIM_BCR 0x%08x -> 0x%08x (reset pulse)\n", b,
++			    usb_rd(gcc, 0x26000));
++		}
++		/* DT qusb@88e2000 qcom,qusb-phy-init-seq: {value, register}. */
++		static const struct { uint8_t v; uint16_t off; } seq[] = {
++			{ 0x23, 0x210 }, { 0x03, 0x04 }, { 0x7c, 0x18c }, { 0x80, 0x2c },
++			{ 0x0a, 0x184 }, { 0x19, 0xb4 }, { 0x40, 0x194 }, { 0x16, 0x198 },
++			{ 0x21, 0x214 }, { 0x08, 0x220 }, { 0x58, 0x224 }, { 0x07, 0x240 },
++			{ 0x29, 0x244 }, { 0xca, 0x248 }, { 0x07, 0x24c }, { 0x03, 0x250 },
++			{ 0x30, 0x23c }, { 0x22, 0x210 },
++		};
++		for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++			*(volatile uint32_t *)(phy + seq[i].off) = (uint32_t)seq[i].v * 0x01010101u;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			delay(10);
++		}
++		delay(200);             /* Linux: 150 us after clearing POWER_DOWN */
++		printf("SWEET USB FIX: QUSB2 init-seq done PWR_CTRL1 0x%02x PLL_STATUS 0x%02x TUNE1 0x%02x TEST1 0x%02x\n",
++		    usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, usb_rd(phy, QUSB2_PLL_STATUS) & 0xff,
++		    usb_rd(phy, 0x240) & 0xff, usb_rd(phy, 0x254) & 0xff);
++	} else if (pwr & QUSB2_PWR_DOWN) {
+ 		*(volatile uint32_t *)(phy + QUSB2_PWR_CTRL1) = (pwr & ~QUSB2_PWR_DOWN) | QUSB2_CLAMP_N_EN;
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		delay(250);                 /* Linux: wait 250 us for the PLL to lock */
+ 	}
++	/* qusb2-v2: core ready = PLL_STATUS bit 0; keep accepting bit 5 too. */
+ 	int i;
+-	for (i = 0; i < 1000 && !(usb_rd(phy, QUSB2_PLL_STATUS) & QUSB2_PLL_LOCKED); i++) {
++	for (i = 0; i < 10000; i++) {
++		uint32_t s = usb_rd(phy, QUSB2_PLL_STATUS) & 0xff;
++		if ((s & 0x01) || (s & QUSB2_PLL_LOCKED)) {
++			break;
++		}
+ 		delay(1);
+ 	}
++	uint32_t s = usb_rd(phy, QUSB2_PLL_STATUS) & 0xff;
+ 	printf("SWEET USB FIX: QUSB2 PWR_CTRL1 0x%02x PLL_STATUS 0x%02x after (%s, %d us)\n",
+-	    usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, usb_rd(phy, QUSB2_PLL_STATUS) & 0xff,
+-	    i < 1000 ? "locked" : "NOT locked", i);
++	    usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, s,
++	    (s & 0x01) ? "core ready" : (s & QUSB2_PLL_LOCKED) ? "locked" : "NOT ready", i);
+ }
+ 
+ #define GUSB2PHYCFG_REG         0xc200
+@@ -1448,6 +1499,13 @@
+ 	printf("SWEET USB: DCFG 0x%08x (DEVSPD %u)\n", dwc_rd(DCFG), dwc_rd(DCFG) & 7u);
+ 	/* Events: disconnect, USB reset, connect done */
+ 	dwc_wr(DEVTEN, 0x7);
++	int earlyrun = 0;
++	PE_parse_boot_argn("sweetusbearlyrun", &earlyrun, sizeof(earlyrun));
++	if (earlyrun) {
++		dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
++		delay(1000);
++		printf("SWEET USB: early RUN_STOP DCTL 0x%08x DSTS 0x%08x\n", dwc_rd(DCTL), dwc_rd(DSTS));
++	}
+ 
+ 	/* Endpoint 0 OUT/IN: start config, control type, max packet 512 until connect done. */
+ 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
