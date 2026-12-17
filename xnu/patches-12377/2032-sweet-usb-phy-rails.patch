@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -557,6 +557,46 @@
+ }
+ 
+ /*
++ * 2032: QUSB2 PHY supplies on sweet (live DT qusb@88e2000): vdd = pm6150_l4
++ * ("ldoa4", 0.824 V init), vdda18 = pm6150_l11 ("ldoa11", 1.696 V init),
++ * vdda33 = pm6150_l17 ("ldoa17", 3.0 V init). After a normal reboot ABL may
++ * leave these LDOs off (fastboot boot kept them on); enable them for the
++ * kernel USB bring-up. Voltage, HPM (raw 7), then enable: the same three
++ * VRM writes as sweet_rpmh_vreg_enable/set. Opt-in from sweet_usb.c only.
++ */
++int
++sweet_rpmh_usb_phy_rails(void)
++{
++	static const struct { const char *res; unsigned mv; } rails[] = {
++		{ "ldoa4", 824 }, { "ldoa11", 1696 }, { "ldoa17", 3000 },
++	};
++	int error = 0;
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		printf("SWEET RPMH: USB PHY rails busy\n");
++		return EBUSY;
++	}
++	if (rh_poisoned) {
++		__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++		printf("SWEET RPMH: USB PHY rails refused: uncertain previous transaction\n");
++		return EIO;
++	}
++	error = rh_map();
++	for (unsigned i = 0; !error && i < sizeof(rails) / sizeof(rails[0]); i++) {
++		struct rh_res found = {0};
++		error = rh_lookup(rails[i].res, RH_VRM, &found);
++		if (!error) {
++			const uint32_t offsets[3] = {0, 8, 4};
++			const uint32_t values[3] = {rails[i].mv, 7, 1};
++			error = rh_send_cmds(rails[i].res, found.addr, 15u, offsets, values, 3,
++			    RH_TIMEOUT_US, NULL);
++		}
++		printf("SWEET RPMH: USB PHY rail %s %u mV -> %d\n", rails[i].res, rails[i].mv, error);
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
++/*
+  * 0226: panel VCI (pm6150_l18 = "ldoa18", an XOB: on/off only, enable register at +4 like
+  * the VRMs) off while the panel sleeps, so the K6 AMOLED is unpowered like on Android (Xiaomi
+  * sweet DT: dsi_panel_pwr_supply_labibb_amoled vdda-3p3 3.0 V, pre-off sleep 10 ms; only the
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -44,6 +44,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern int sweet_smmu_map_sid(unsigned sid);
++extern int sweet_rpmh_usb_phy_rails(void);   /* 2032: QUSB2 PHY LDOs */
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -1278,6 +1279,13 @@
+ 	}
+ 	int full = 0;
+ 	PE_parse_boot_argn("sweetusbphyfull", &full, sizeof(full));
++	int vreg = 0;
++	PE_parse_boot_argn("sweetusbvreg", &vreg, sizeof(vreg));
++	if (vreg) {
++		int ve = sweet_rpmh_usb_phy_rails();
++		printf("SWEET USB FIX: PHY rails (ldoa4/11/17 %s) -> %d\n", ve ? "FAILED" : "on", ve);
++		delay(1000);
++	}
+ 	/* The block replicates each 8-bit register across the 32-bit word. */
+ 	uint32_t pwr = usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, pll = usb_rd(phy, QUSB2_PLL_STATUS) & 0xff;
+ 	printf("SWEET USB FIX: QUSB2 PWR_CTRL1 0x%02x PLL_STATUS 0x%02x before (full=%d)\n", pwr, pll, full);
