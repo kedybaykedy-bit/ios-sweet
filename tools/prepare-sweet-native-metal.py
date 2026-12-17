@@ -864,11 +864,15 @@ native_render_surface(struct rwa_texture *texture)
    struct pipe_constant_buffer native_cb[PIPE_SHADER_TYPES][PIPE_MAX_CONSTANT_BUFFERS];
    bool native_cb_valid[PIPE_SHADER_TYPES][PIPE_MAX_CONSTANT_BUFFERS], native_buffer_writes;
    uint64_t native_cb_calls, native_cb_reused, native_cb_ns;
+   struct pipe_viewport_state native_vp; bool native_vp_valid;
+   struct pipe_scissor_state native_sc; bool native_sc_valid;
+   struct pipe_blend_color native_bc; bool native_bc_valid;
    struct {
       const void *source;
       unsigned bytes;
       uint64_t generation;
       struct pipe_constant_buffer cb;
+      unsigned char *copy;
    } native_uploads[256];
    unsigned native_upload_count;
    uint64_t native_upload_generation, native_upload_hits, native_upload_misses, native_upload_ns, native_upload_bytes;
@@ -967,7 +971,26 @@ native_bind_constant(struct rwa_device *d, enum pipe_shader_type stage,unsigned 
          !(d->native_uploads[i].generation==d->native_upload_generation &&
            d->native_uploads[i].source==cb->user_buffer && d->native_uploads[i].bytes==cb->buffer_size))i++;
       if(i<d->native_upload_count) {
-         resolved=d->native_uploads[i].cb;d->native_upload_hits++;
+         if(d->native_uploads[i].copy &&
+            memcmp(d->native_uploads[i].copy,cb->user_buffer,cb->buffer_size)==0) {
+            resolved=d->native_uploads[i].cb;d->native_upload_hits++;
+         } else {
+            /* 2035: the same staging address can be reused with new bytes inside one command
+             * (CoreAnimation setFragmentBytes on a stack buffer): compare the contents, never
+             * return stale uniforms. */
+            uint64_t began=native_now_ns();
+            struct pipe_constant_buffer uploaded={.buffer_size=cb->buffer_size};
+            u_upload_data(d->pipe->stream_uploader,0,cb->buffer_size,64,cb->user_buffer,
+                          &uploaded.buffer_offset,&uploaded.buffer);
+            d->native_upload_ns+=native_now_ns()-began;
+            if(uploaded.buffer) {
+               pipe_resource_reference(&d->native_uploads[i].cb.buffer,NULL);
+               d->native_uploads[i].cb=uploaded;
+               if(d->native_uploads[i].copy)memcpy(d->native_uploads[i].copy,cb->user_buffer,cb->buffer_size);
+               d->native_upload_misses++;d->native_upload_bytes+=cb->buffer_size;
+               resolved=uploaded;
+            }
+         }
       } else if(i<ARRAY_SIZE(d->native_uploads)) {
          uint64_t began=native_now_ns();
          struct pipe_constant_buffer uploaded={.buffer_size=cb->buffer_size};
@@ -978,6 +1001,8 @@ native_bind_constant(struct rwa_device *d, enum pipe_shader_type stage,unsigned 
          d->native_upload_ns+=native_now_ns()-began;
          if(uploaded.buffer) {
             d->native_uploads[i].source=cb->user_buffer;d->native_uploads[i].bytes=cb->buffer_size;
+            d->native_uploads[i].copy=malloc(cb->buffer_size);
+            if(d->native_uploads[i].copy)memcpy(d->native_uploads[i].copy,cb->user_buffer,cb->buffer_size);
             d->native_uploads[i].generation=d->native_upload_generation;d->native_uploads[i].cb=uploaded;
             d->native_upload_count++;d->native_upload_misses++;d->native_upload_bytes+=cb->buffer_size;
             resolved=uploaded;
@@ -1069,17 +1094,33 @@ bind_stage(''')
       vx=draw->native_viewport[0];vy=draw->native_viewport[1];
       vw=draw->native_viewport[2];vh=draw->native_viewport[3];
    }
-   pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){''')
+   struct pipe_viewport_state native_vp_new={''')
     s=replace(s,'      .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },\n      .translate = { w / 2.0f, h / 2.0f, znear } });', '''      .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
-      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } });
+      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } };
+   /* 2035: only touch viewport/scissor/blend state when it actually changed. Calling these every draw
+    * dirtied Gallium state and forced freedreno to rebuild streaming scissor/blend state per draw
+    * (draw_vbo_us 1.45 s / 23.6k draws in the liquid-glass animation window). */
+   if(!device->native_vp_valid || memcmp(&device->native_vp,&native_vp_new,sizeof native_vp_new)) {
+      pipe->set_viewport_states(pipe, 0, 1, &native_vp_new);
+      device->native_vp=native_vp_new;device->native_vp_valid=true;
+   }
    struct pipe_scissor_state scissor={.minx=0,.miny=0,.maxx=w,.maxy=h};
    if(draw->native_flags&2) {
       scissor.minx=MIN2(draw->native_scissor[0],w);scissor.miny=MIN2(draw->native_scissor[1],h);
       scissor.maxx=scissor.minx+MIN2(draw->native_scissor[2],w-scissor.minx);
       scissor.maxy=scissor.miny+MIN2(draw->native_scissor[3],h-scissor.miny);
    }
-   pipe->set_scissor_states(pipe,0,1,&scissor);
-   pipe->set_blend_color(pipe,&(struct pipe_blend_color){.color={draw->native_blend[0],draw->native_blend[1],draw->native_blend[2],draw->native_blend[3]}});''')
+   if(!device->native_sc_valid || memcmp(&device->native_sc,&scissor,sizeof scissor)) {
+      pipe->set_scissor_states(pipe,0,1,&scissor);
+      device->native_sc=scissor;device->native_sc_valid=true;
+   }
+   if(draw->native_flags&4) {
+      struct pipe_blend_color blend_color={.color={draw->native_blend[0],draw->native_blend[1],draw->native_blend[2],draw->native_blend[3]}};
+      if(!device->native_bc_valid || memcmp(&device->native_bc,&blend_color,sizeof blend_color)) {
+         pipe->set_blend_color(pipe,&blend_color);
+         device->native_bc=blend_color;device->native_bc_valid=true;
+      }
+   }''')
     # Cull/fill are explicitly checked by frontend; don't silently ignore them.
     s+='\n#include "sweet_native_ext.c"\n'
     p.write_text(s)

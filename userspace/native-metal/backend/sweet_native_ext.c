@@ -164,8 +164,11 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
    } else result=finish_or_say_why(d,false,"command buffer",why,n);
    sweet_transport_command_end();
    if(submitted)*submitted=sweet_transport_submitted_fence();
-   for(unsigned i=0;i<d->native_upload_count;i++)
+   for(unsigned i=0;i<d->native_upload_count;i++) {
       pipe_resource_reference(&d->native_uploads[i].cb.buffer,NULL);
+      free(d->native_uploads[i].copy);
+      d->native_uploads[i].copy=NULL;
+   }
    d->native_upload_count=0;
    // Work objects still retain every sampler/texture here. Clear raw sampler
    // state pointers before returning control to callers that can destroy them.
