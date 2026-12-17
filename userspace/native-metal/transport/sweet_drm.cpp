@@ -428,9 +428,19 @@ int surface_description(uint32_t id, struct redwood_drm_surface *out, IOSurfaceR
 int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
     unsigned index=0;
     while(index<MaxBO && state.buffers[index].kernel) ++index;
+    uint64_t raw_bytes=bytes;
     bytes=rounded(bytes);
-    if (index==MaxBO) return ENOSPC;
-    if (!bytes || bytes>state.params.max_bo_bytes) return EINVAL;
+    if (index==MaxBO) {
+        fprintf(stderr,"SweetNativeMetal: BoAlloc FAIL MaxBO=%u full raw=%llu bytes=%llu\n",
+                MaxBO,(unsigned long long)raw_bytes,(unsigned long long)bytes);
+        return ENOSPC;
+    }
+    if (!bytes || bytes>state.params.max_bo_bytes) {
+        fprintf(stderr,"SweetNativeMetal: BoAlloc FAIL invalid raw=%llu bytes=%llu max=%llu\n",
+                (unsigned long long)raw_bytes,(unsigned long long)bytes,
+                (unsigned long long)state.params.max_bo_bytes);
+        return EINVAL;
+    }
     if(!s) {
         for(size_t i=pool.size();i--;) if(pool[i].size==bytes) {
             pool_bytes-=bytes;++pool_hits;
@@ -443,7 +453,11 @@ int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
         ++pool_misses;
     }
     uint64_t va=reserve(bytes);
-    if (!va) return ENOSPC;
+    if (!va) {
+        fprintf(stderr,"SweetNativeMetal: BoAlloc FAIL reserve bytes=%llu live=%zu\n",
+                (unsigned long long)bytes,ranges.size());
+        return ENOSPC;
+    }
     Buffer b;
     b.size=bytes;b.flags=flags;
     NativeAdrenoAbiBoAllocReply reply{};
@@ -464,13 +478,21 @@ int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
         e=call(NativeAdrenoMethodBoAlloc,&req,sizeof req,&reply,sizeof reply);
     }
     if(!e && !reply.handle)e=EPROTO;
-    if(e) {if(b.surface)CFRelease(b.surface);return e;}
+    if(e) {
+        fprintf(stderr,"SweetNativeMetal: BoAlloc FAIL call e=%d bytes=%llu surface=%d live=%zu\n",
+                e,(unsigned long long)bytes,s?1:0,ranges.size());
+        if(b.surface)CFRelease(b.surface);
+        return e;
+    }
     b.kernel=reply.handle;state.buffers[index]=std::move(b);
     Buffer &live=state.buffers[index];
     NativeAdrenoAbiBoMap map{live.kernel,va,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
     e=call(NativeAdrenoMethodBoMap,&map,sizeof map,&mapped,sizeof mapped);
     if(!e && mapped.iova!=va)e=EPROTO;
-    if(e){release(live);return e;}
+    if(e){
+        fprintf(stderr,"SweetNativeMetal: BoMap FAIL e=%d bytes=%llu\n",e,(unsigned long long)bytes);
+        release(live);return e;
+    }
     live.iova=va;ranges[va]=live.size;
     if(!s) {
         NativeAdrenoAbiBoCpuMap req{live.kernel};

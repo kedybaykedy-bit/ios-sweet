@@ -189,6 +189,36 @@ def adapt_disk_cache(mesa):
 #else"""%uuid.uuid4().hex)
     p.write_text(text)
 
+def adapt_shader_bo_null_check(mesa):
+    # 26d: upload_shader_variant() did not check fd_bo_new() for NULL and called fd_bo_mark_for_dump(v->bo)
+    # unconditionally, so a failed shader BO allocation (size 0 or ENOSPC) crashed backboardd's ir3 queue
+    # thread at +0x25a640 (far 0x18). Log the variant size/name and skip the upload instead; the transport
+    # now prints the failing allocate() path too.
+    p=mesa/'src/gallium/drivers/freedreno/ir3/ir3_gallium.c';text=p.read_text()
+    old='''   v->bo =
+      fd_bo_new(compiler->dev, v->info.size, FD_BO_NOMAP,
+                "%s:%s", ir3_shader_stage(v), v->name);
+
+   /* Always include shaders in kernel crash dumps. */
+   fd_bo_mark_for_dump(v->bo);
+
+   fd_bo_upload(v->bo, v->bin, 0, v->info.size);'''
+    new='''   v->bo =
+      fd_bo_new(compiler->dev, v->info.size, FD_BO_NOMAP,
+                "%s:%s", ir3_shader_stage(v), v->name);
+   if (!v->bo) {
+      fprintf(stderr, "SweetNativeMetal: shader BO allocation failed: stage=%s name=%s size=%u bin=%p\\n",
+              ir3_shader_stage(v), v->name ? v->name : "(null)", v->info.size, v->bin);
+      return;
+   }
+
+   /* Always include shaders in kernel crash dumps. */
+   fd_bo_mark_for_dump(v->bo);
+
+   fd_bo_upload(v->bo, v->bin, 0, v->info.size);'''
+    if text.count(old)!=1:raise SystemExit('ir3 upload_shader_variant context changed')
+    p.write_text(text.replace(old,new))
+
 def adapt_tex_prefetch(mesa):
     # 26c: the FS pre-dispatch texture fetch reads 0 for glass_background_no_bleed's shape map (dock and Search-pill
     # glass vanish after a home-screen scroll); the same read as an ordinary sam (nudged coordinates, explicit level or
@@ -224,6 +254,7 @@ def prepare_mesa(donor,archive):
     adapt_submit_merging(mesa)
     adapt_tex_prefetch(mesa)
     adapt_disk_cache(mesa)
+    adapt_shader_bo_null_check(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     # Header reconstructed from the same tracked kernel patch series as Metal2.
