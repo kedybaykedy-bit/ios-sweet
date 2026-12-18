@@ -237,8 +237,11 @@ static struct device devices[] = {
  */
 #define MIC_SOURCE              'imic'
 #define MANUFACTURER            CFSTR("sweet")
-/* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
-#define TIMESTAMP_PERIOD        16384
+/* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use.
+ * 2026-12-18 (iOS 26): was 16384 (341 ms). The iOS 26 HAL host then feeds the device in large bursts:
+ * the PCM FIFO in wland ran dry between bursts and the speaker stuttered (starts 5-8/s). 512 frames
+ * (10.67 ms) keeps the I/O cycle small and steady, as an iPhone's own device does. */
+#define TIMESTAMP_PERIOD        512
 
 static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
