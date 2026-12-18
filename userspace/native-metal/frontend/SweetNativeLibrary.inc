@@ -102,6 +102,10 @@ static unsigned native_constant_bytes(NSUInteger type) {
         if(n)[names addObject:[NSString stringWithUTF8String:n]];
     }return names;
 }
+/* iOS 26 MTLLibrary asks for its extern function names; the generic unimplemented
+ * fallback answered nil and the caller (RenderBox/IconServices) inserted nil into an
+ * NSMutableArray and aborted (iconservicesagent crash loop). No extern functions exist. */
+- (NSArray *)externFunctionNames {return @[];}
 - (id)newFunctionWithName:(NSString *)name {
     NSError *error=nil;id f=[self newFunctionWithName:name constantValues:nil error:&error];
     if(!f)rw_print("function %s: %s\n",[name UTF8String],[[error localizedDescription] UTF8String]);return f;
