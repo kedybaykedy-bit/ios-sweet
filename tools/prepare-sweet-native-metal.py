@@ -1325,6 +1325,8 @@ def adapt_frontend(donor):
 #include <pthread/qos.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <math.h>
 
 static bool native_async_commits(void);
