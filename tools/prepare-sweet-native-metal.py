@@ -699,7 +699,7 @@ pass_leaves(nir_call_instr *call, unsigned *idx, const struct air_val *v)
     s=replace(s,'#define RWA_FENCE_TIMEOUT_NS 2000000000ull','#define RWA_FENCE_TIMEOUT_NS 20000000000ull')
     s=replace(s,'"the GPU did not finish the %s within two seconds. Anything in "',
                 '"the GPU did not finish the %s within twenty seconds. Anything in "')
-    s=replace(s,'#include "air_metal.h"','#include "sweet_native_ext.h"\n#include "util/u_framebuffer.h"\n#include <math.h>\n#include <time.h>\n#include "util/u_upload_mgr.h"\nstatic void native_pass_note(const char *, unsigned, unsigned);\nstatic int native_should_skip(const char *);')
+    s=replace(s,'#include "air_metal.h"','#include "sweet_native_ext.h"\n#include "util/u_framebuffer.h"\n#include <math.h>\n#include <time.h>\n#include "util/u_upload_mgr.h"\nstatic void native_pass_note(const char *, unsigned, unsigned);\nstatic int native_should_skip(const char *);\nstatic unsigned native_compute_count;')
     s=replace(s,'#include "nir_air.h"','#include "nir_air.h"\n#include "air_live_resources.inc"\n#include "air_stage_link.inc"\n#include "air_vertex_exports.inc"')
     # Metal ALWAYS enables primitive restart for indexed strip draws (0xFFFF /
     # 0xFFFFFFFF), the donor turned it off ("Metal has no restart index"). The
@@ -868,6 +868,8 @@ native_render_surface(struct rwa_texture *texture)
    struct pipe_viewport_state native_vp; bool native_vp_valid;
    struct pipe_scissor_state native_sc; bool native_sc_valid;
    struct pipe_blend_color native_bc; bool native_bc_valid;
+   void *native_blend, *native_dsa, *native_rast, *native_vs, *native_fs, *native_velem;
+   unsigned char native_sref[2]; bool native_sref_valid;
    struct {
       const void *source;
       unsigned bytes;
@@ -1054,7 +1056,7 @@ bind_stage(''')
                 '      native_constants(device, 1, render->mem_ctx, fragment_bitcode, fragment_size, &ffc);')
     s=replace(s,'         air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);',
                 '         native_constants(device, 0, render->mem_ctx, vertex_bitcode, vertex_size, &vfc);')
-    s=replace(s,'   pipe->launch_grid(pipe, &grid);','   pipe->launch_grid(pipe, &grid);\n   pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);')
+    s=replace(s,'   pipe->launch_grid(pipe, &grid);','   pipe->launch_grid(pipe, &grid);\n   native_compute_count++;\n   pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);')
     s=replace(s,'   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);',
                 '   int rc = device->in_command ? 0 : finish_or_say_why(device, true, "dispatch", why, why_size);')
     s=replace(s,'   rc = finish_or_say_why(device, true, "draw", why, why_size);',
@@ -1128,6 +1130,24 @@ bind_stage(''')
         '   { unsigned pw=w, ph=h; if(draw->native_flags&2) { pw=MIN2(draw->native_scissor[2],w); ph=MIN2(draw->native_scissor[3],h); }\n'
         '     native_pass_note(fname, pw, ph); }\n'
         '   /* Everything each stage declares has to be bound, the same check a dispatch makes. */')
+    # Cache bound pipeline state objects: freedreno marks the state dirty on every bind, so
+    # rebinding the same objects per draw re-emits them into the ring (draw_vbo_us).
+    s=replace(s,'   pipe->bind_blend_state(pipe, render->blend);',
+        '   if(device->native_blend!=render->blend) { pipe->bind_blend_state(pipe, render->blend); device->native_blend=render->blend; }')
+    s=replace(s,'   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso\n                                                                  : render->dsa);',
+        '   { void *ndsa=draw->depth_stencil ? draw->depth_stencil->cso : render->dsa;\n'
+        '     if(device->native_dsa!=ndsa) { pipe->bind_depth_stencil_alpha_state(pipe, ndsa); device->native_dsa=ndsa; } }')
+    s=replace(s,'   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){\n      .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),\n                     (uint8_t)(draw->stencil_reference[1] & 0xff) } });',
+        '   { unsigned char s0=(unsigned char)(draw->stencil_reference[0]&0xff), s1=(unsigned char)(draw->stencil_reference[1]&0xff);\n'
+        '     if(!device->native_sref_valid || device->native_sref[0]!=s0 || device->native_sref[1]!=s1) {\n'
+        '        pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){ .ref_value = { s0, s1 } });\n'
+        '        device->native_sref[0]=s0; device->native_sref[1]=s1; device->native_sref_valid=true; } }')
+    s=replace(s,'   pipe->bind_rasterizer_state(pipe, render->rast);\n   pipe->bind_vs_state(pipe, render->vs_cso);\n   pipe->bind_fs_state(pipe, render->fs_cso);',
+        '   if(device->native_rast!=render->rast) { pipe->bind_rasterizer_state(pipe, render->rast); device->native_rast=render->rast; }\n'
+        '   if(device->native_vs!=render->vs_cso) { pipe->bind_vs_state(pipe, render->vs_cso); device->native_vs=render->vs_cso; }\n'
+        '   if(device->native_fs!=render->fs_cso) { pipe->bind_fs_state(pipe, render->fs_cso); device->native_fs=render->fs_cso; }')
+    s=replace(s,'   pipe->bind_vertex_elements_state(pipe, render->velem);',
+        '   if(device->native_velem!=render->velem) { pipe->bind_vertex_elements_state(pipe, render->velem); device->native_velem=render->velem; }')
     # Cull/fill are explicitly checked by frontend; don't silently ignore them.
     s+='\n#include "sweet_native_ext.c"\n'
     p.write_text(s)

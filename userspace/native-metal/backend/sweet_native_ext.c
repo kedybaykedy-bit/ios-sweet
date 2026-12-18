@@ -17,6 +17,7 @@ static void native_perf_log(const char *fmt,...) {
 }
 
 static uint64_t native_now_ns(void);
+static unsigned native_clear_count, native_blit_count;
 /* Per-window shader histogram keyed by the full fragment entry point name. */
 struct native_pass_slot { char name[64]; unsigned calls; unsigned long long px; };
 static struct native_pass_slot native_passes[128];
@@ -260,10 +261,11 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
    uint64_t ended=native_now_ns();
    d->native_finish_ns+=ended-encoded;d->native_command_count++;
    if(ended-d->native_window_ns>=5000000000ull) {
-      native_perf_log("t=%llu FE win=%llu cmd=%llu draws=%llu enc_us=%llu enc_max_us=%llu draws_max=%u draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
+      native_perf_log("t=%llu FE win=%llu cmd=%llu draws=%llu comp=%u clear=%u blit=%u enc_us=%llu enc_max_us=%llu draws_max=%u draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
          (unsigned long long)(ended/1000000),
          (unsigned long long)((ended-d->native_window_ns)/1000000),
          (unsigned long long)d->native_command_count,(unsigned long long)d->native_draw_count,
+         native_compute_count,native_clear_count,native_blit_count,
          (unsigned long long)(d->native_encode_ns/1000),(unsigned long long)(d->native_encode_max_ns/1000),d->native_draws_max,
          (unsigned long long)(d->native_draw_ns/1000),
          (unsigned long long)(d->native_finish_ns/1000),
@@ -299,7 +301,7 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
       fprintf(stderr,"SweetNativeMetal: bounded constant uploads count=%llu avoided_bytes=%llu\n",
          (unsigned long long)d->native_uniform_trimmed,(unsigned long long)d->native_uniform_trim_bytes);
       native_pass_log();
-      d->native_encode_max_ns=0; d->native_draws_max=0;
+      d->native_encode_max_ns=0; d->native_draws_max=0; native_compute_count=native_clear_count=native_blit_count=0;
       d->native_uniform_trimmed=d->native_uniform_trim_bytes=0;
       d->native_upload_hits=d->native_upload_misses=d->native_upload_ns=d->native_upload_bytes=0;
       d->native_cb_ns=d->native_views_ns=d->native_images_ns=d->native_samplers_ns=d->native_binding_reused=0;
@@ -340,6 +342,7 @@ int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned cou
                const float values[8][4],struct rwa_texture *depth,const float *z,const unsigned *s,
                const unsigned *levels,const unsigned *layers,char *why,size_t n)
 {
+   native_clear_count++;
    if(!d || d->lost || count>8 || (mask>>count)){say(why,n,"invalid clear attachments");return -1;}
    for(unsigned i=0;i<count;i++)if(mask&(1u<<i)) {
       if(!color || !color[i]){say(why,n,"clear attachment %u is missing",i);return -1;}
@@ -393,6 +396,7 @@ int rwa_copy_texture(struct rwa_device *d,struct rwa_texture *src,unsigned src_s
                      const unsigned so[3],const unsigned size[3],struct rwa_texture *dst,unsigned dst_slice,
                      unsigned dst_level,const unsigned dor[3],char *why,size_t n)
 {
+   native_blit_count++;
    if(!d || d->lost || !src || !dst || !src->res || !dst->res){say(why,n,"blit: invalid texture copy");return -1;}
    struct pipe_resource *s=src->res,*t=dst->res;
    src_level+=src->native_base_level;src_slice+=src->native_base_layer;   /* 26c views */
@@ -427,6 +431,7 @@ int rwa_copy_texture(struct rwa_device *d,struct rwa_texture *src,unsigned src_s
 }
 int rwa_generate_mipmaps(struct rwa_device *d,struct rwa_texture *tex,char *why,size_t n)
 {
+   native_blit_count++;
    if(!d || d->lost || !tex || !tex->res){say(why,n,"blit: invalid mipmap texture");return -1;}
    struct pipe_resource *r=tex->res;
    const unsigned base=tex->native_base_level,last=tex->native_levels?base+tex->native_levels-1:r->last_level;
@@ -448,6 +453,7 @@ int rwa_generate_mipmaps(struct rwa_device *d,struct rwa_texture *tex,char *why,
 int rwa_copy_buffer(struct rwa_device *d,struct rwa_buffer *src,size_t so,struct rwa_buffer *dst,size_t dof,
                     size_t size,char *why,size_t n)
 {
+   native_blit_count++;
    if(!d || d->lost || !src || !dst){say(why,n,"blit: invalid buffer copy");return -1;}
    if(!size)return 0;
    if(so>src->size || size>src->size-so || dof>dst->size || size>dst->size-dof || size>UINT32_MAX){
@@ -460,6 +466,7 @@ int rwa_copy_buffer(struct rwa_device *d,struct rwa_buffer *src,size_t so,struct
 }
 int rwa_fill_buffer(struct rwa_device *d,struct rwa_buffer *buf,size_t off,size_t size,uint8_t value,char *why,size_t n)
 {
+   native_blit_count++;
    if(!d || d->lost || !buf){say(why,n,"blit: invalid buffer fill");return -1;}
    if(!size)return 0;
    if(off>buf->size || size>buf->size-off || size>UINT32_MAX){say(why,n,"blit: fill outside its buffer");return -1;}
