@@ -9,6 +9,19 @@ jobs:
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
+      - name: Cache Homebrew compiler tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Homebrew
+            /usr/local/Cellar
+            /usr/local/opt
+            /usr/local/bin/bison
+            /usr/local/bin/flex
+            /usr/local/bin/ninja
+            /usr/local/share/bison
+            /usr/local/share/flex
+          key: brew-compiler-tools-${{ runner.os }}-${{ runner.arch }}-v1
       - name: Install native compiler build tools
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1

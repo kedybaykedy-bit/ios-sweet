@@ -19,7 +19,7 @@ static void native_pass_note(const char *name,unsigned w,unsigned h)
    unsigned idx=(unsigned)((((uintptr_t)name)>>4)+(((uintptr_t)name)>>12))&63u;
    for(unsigned i=0;i<64;i++) {
       struct native_pass_slot *p=&native_passes[(idx+i)&63u];
-      if(!p->key || p->key==name || !strcmp(p->name,name)) {
+      if(!p->key || !strcmp(p->name,name)) {
          if(!p->key) { p->key=name; snprintf(p->name,sizeof p->name,"%s",name); }
          p->calls++; p->px+=(unsigned long long)w*h; return;
       }

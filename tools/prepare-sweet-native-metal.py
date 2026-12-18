@@ -1123,7 +1123,9 @@ bind_stage(''')
    }''')
     # Per-window fragment histogram for tuning (pass name, draws, pixels)
     s=replace(s,'   /* Everything each stage declares has to be bound, the same check a dispatch makes. */',
-        '   native_pass_note(fname, w, h);\n   /* Everything each stage declares has to be bound, the same check a dispatch makes. */')
+        '   { unsigned pw=w, ph=h; if(draw->native_flags&2) { pw=MIN2(draw->native_scissor[2],w); ph=MIN2(draw->native_scissor[3],h); }\n'
+        '     native_pass_note(fname, pw, ph); }\n'
+        '   /* Everything each stage declares has to be bound, the same check a dispatch makes. */')
     # Cull/fill are explicitly checked by frontend; don't silently ignore them.
     s+='\n#include "sweet_native_ext.c"\n'
     p.write_text(s)
