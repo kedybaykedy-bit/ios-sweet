@@ -1207,7 +1207,8 @@ static void native_completion_finish(struct native_completion *item)
         if(!native_completion_stats.window)native_completion_stats.window=done;
         if(done-native_completion_stats.window>=5000000000ull) {
             const uint64_t n=native_completion_stats.count;
-            native_perf_log_line("AC win=%llu n=%llu lat_avg_us=%llu lat_max_us=%llu polls=%llu handlers=%llu fail=%llu wait_completed=%llu late_sched=%llu\n",
+            native_perf_log_line("t=%llu AC win=%llu n=%llu lat_avg_us=%llu lat_max_us=%llu polls=%llu handlers=%llu fail=%llu wait_completed=%llu late_sched=%llu\n",
+                (unsigned long long)(done/1000000),
                 (unsigned long long)((done-native_completion_stats.window)/1000000),(unsigned long long)n,
                 (unsigned long long)(n?native_completion_stats.latency/n/1000:0),
                 (unsigned long long)(native_completion_stats.latency_max/1000),
@@ -1251,7 +1252,7 @@ static bool native_late_scheduled(void)
         on=access("/var/local/sweet-native-early-scheduled",F_OK)!=0;
         fprintf(stderr,"SweetNativeMetal: scheduled handlers delivered %s\n",
                 on?"after the GPU fence (late; /var/local/sweet-native-early-scheduled restores early)":"at submission (early)");
-        native_perf_log_line("MODE scheduled=%s\n",on?"late":"early");
+        native_perf_log_line("t=%llu MODE scheduled=%s\n",(unsigned long long)(native_completion_now()/1000000),on?"late":"early");
     }
     return on==1;
 }

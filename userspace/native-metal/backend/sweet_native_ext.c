@@ -194,7 +194,8 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
    uint64_t ended=native_now_ns();
    d->native_finish_ns+=ended-encoded;d->native_command_count++;
    if(ended-d->native_window_ns>=5000000000ull) {
-      native_perf_log("FE win=%llu cmd=%llu draws=%llu enc_us=%llu draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
+      native_perf_log("t=%llu FE win=%llu cmd=%llu draws=%llu enc_us=%llu draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
+         (unsigned long long)(ended/1000000),
          (unsigned long long)((ended-d->native_window_ns)/1000000),
          (unsigned long long)d->native_command_count,(unsigned long long)d->native_draw_count,
          (unsigned long long)(d->native_encode_ns/1000),(unsigned long long)(d->native_draw_ns/1000),

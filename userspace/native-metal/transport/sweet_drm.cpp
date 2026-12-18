@@ -124,8 +124,8 @@ struct SubmitTiming {
             (unsigned long long)pool_hits,(unsigned long long)pool_misses,(unsigned long long)(pool_bytes>>20),
             (unsigned long long)state.cleans,(unsigned long long)state.clean_skips,
             (unsigned long long)state.gpu_use_marks,state.gpu_uses.size());
-        perf_log("TX win=%llu sub=%llu ibs=%llu cpu_us=%llu ioctl_us=%llu cache_us=%llu fence_us=%llu wait_us=%llu pool=%llu/%llu cleans=%llu skips=%llu inuse_marks=%llu inuse_now=%zu backoff=%llu\n",
-            (unsigned long long)((now-timings.began)/1000000),
+        perf_log("t=%llu TX win=%llu sub=%llu ibs=%llu cpu_us=%llu ioctl_us=%llu cache_us=%llu fence_us=%llu wait_us=%llu pool=%llu/%llu cleans=%llu skips=%llu inuse_marks=%llu inuse_now=%zu backoff=%llu\n",
+            (unsigned long long)(now/1000000),(unsigned long long)((now-timings.began)/1000000),
             (unsigned long long)timings.submits,(unsigned long long)timings.ibs,
             (unsigned long long)(timings.total/1000),(unsigned long long)(timings.ioctl/1000),
             (unsigned long long)(timings.cache/1000),(unsigned long long)(timings.fence/1000),
@@ -143,7 +143,7 @@ struct SubmitTiming {
             char fb[1024];size_t len=sizeof fb-1;
             if(sysctlbyname("kern.sweet_fb",fb,&len,nullptr,0)==0) {
                 fb[len<sizeof fb?len:sizeof fb-1]=0;
-                perf_log("FB %s\n",fb);
+                perf_log("t=%llu FB %s\n",(unsigned long long)(now/1000000),fb);
                 const char *tail=strstr(fb,"copy_us=");
                 if(tail)fprintf(stderr,"SweetNativeMetal: sweet_fb %s",tail);
             }
