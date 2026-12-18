@@ -861,6 +861,7 @@ native_render_surface(struct rwa_texture *texture)
    bool in_command, lost;
    uint64_t native_begin_ns, native_window_ns, native_draw_ns, native_encode_ns, native_finish_ns;
    uint64_t native_draw_count, native_command_count, native_phase_ns[4];
+   uint64_t native_encode_max_ns; unsigned native_draws_max;
    struct pipe_constant_buffer native_cb[PIPE_SHADER_TYPES][PIPE_MAX_CONSTANT_BUFFERS];
    bool native_cb_valid[PIPE_SHADER_TYPES][PIPE_MAX_CONSTANT_BUFFERS], native_buffer_writes;
    uint64_t native_cb_calls, native_cb_reused, native_cb_ns;
@@ -1215,6 +1216,16 @@ static void native_completion_finish(struct native_completion *item)
         [completed release];
         if(queue)dispatch_release(queue);
         const uint64_t done=native_completion_now(),waited=done-item->queued_ns;
+        if(waited>15000000ull) {
+            unsigned works=0;
+            if([commandBuffer respondsToSelector:@selector(nativeWorkCount)])
+                works=(unsigned)[(id)commandBuffer nativeWorkCount];
+            NSString *slabel=commandBuffer_label_of(commandBuffer);
+            native_perf_log_line("t=%llu SLOW fence=%llu us=%llu works=%u label=%s\n",
+                (unsigned long long)(done/1000000),(unsigned long long)item->fence,
+                (unsigned long long)(waited/1000),works,
+                slabel!=nil?[slabel UTF8String]:"(none)");
+        }
         native_completion_stats.count++;native_completion_stats.failures+=rc!=0;
         native_completion_stats.latency+=waited;
         if(waited>native_completion_stats.latency_max)native_completion_stats.latency_max=waited;
@@ -1526,6 +1537,8 @@ static _Atomic unsigned long long native_wait_until_completed;
     if(*queue)dispatch_retain(*queue);
     return completed;
 }
+
+- (NSUInteger)nativeWorkCount { return [_work count]; }
 
 - (void)redwoodDeliverHandlers
 {''')

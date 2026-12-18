@@ -218,6 +218,8 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
    if(!d || !d->in_command){say(why,n,"no command buffer is executing");return -1;}
    uint64_t encoded=native_now_ns();
    d->native_encode_ns+=encoded-d->native_begin_ns;
+   if(encoded-d->native_begin_ns>d->native_encode_max_ns)d->native_encode_max_ns=encoded-d->native_begin_ns;
+   { unsigned cdraws=d->native_draw_count-native_cpu_draw_count_at_begin; if(cdraws>d->native_draws_max)d->native_draws_max=cdraws; }
    native_cpu_commands[native_begin_cpu]++;
    native_cpu_encode_ns[native_begin_cpu]+=encoded-d->native_begin_ns;
    native_cpu_draws[native_begin_cpu]+=d->native_draw_count-native_cpu_draw_count_at_begin;
@@ -258,11 +260,12 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
    uint64_t ended=native_now_ns();
    d->native_finish_ns+=ended-encoded;d->native_command_count++;
    if(ended-d->native_window_ns>=5000000000ull) {
-      native_perf_log("t=%llu FE win=%llu cmd=%llu draws=%llu enc_us=%llu draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
+      native_perf_log("t=%llu FE win=%llu cmd=%llu draws=%llu enc_us=%llu enc_max_us=%llu draws_max=%u draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
          (unsigned long long)(ended/1000000),
          (unsigned long long)((ended-d->native_window_ns)/1000000),
          (unsigned long long)d->native_command_count,(unsigned long long)d->native_draw_count,
-         (unsigned long long)(d->native_encode_ns/1000),(unsigned long long)(d->native_draw_ns/1000),
+         (unsigned long long)(d->native_encode_ns/1000),(unsigned long long)(d->native_encode_max_ns/1000),d->native_draws_max,
+         (unsigned long long)(d->native_draw_ns/1000),
          (unsigned long long)(d->native_finish_ns/1000),
          (unsigned long long)(d->native_phase_ns[0]/1000),(unsigned long long)(d->native_phase_ns[1]/1000),
          (unsigned long long)(d->native_phase_ns[2]/1000),(unsigned long long)(d->native_phase_ns[3]/1000),
@@ -296,6 +299,7 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
       fprintf(stderr,"SweetNativeMetal: bounded constant uploads count=%llu avoided_bytes=%llu\n",
          (unsigned long long)d->native_uniform_trimmed,(unsigned long long)d->native_uniform_trim_bytes);
       native_pass_log();
+      d->native_encode_max_ns=0; d->native_draws_max=0;
       d->native_uniform_trimmed=d->native_uniform_trim_bytes=0;
       d->native_upload_hits=d->native_upload_misses=d->native_upload_ns=d->native_upload_bytes=0;
       d->native_cb_ns=d->native_views_ns=d->native_images_ns=d->native_samplers_ns=d->native_binding_reused=0;
