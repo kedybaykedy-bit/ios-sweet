@@ -122,11 +122,34 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *device,void *surf
         if(told++<4)fprintf(stderr,"SweetNativeMetal: IOSurface %u %#x planes %zu: plane0 offset %ld bpr %zu (surface bpr %zu) %zux%zu\n",
             IOSurfaceGetID(s),surface_format,surface_planes,(long)(p0-b0),r0,IOSurfaceGetBytesPerRow(s),
             IOSurfaceGetWidthOfPlane(s,0),IOSurfaceGetHeightOfPlane(s,0));
-        if(surface_planes!=1 || surface_format!=0x26424741u || !p0 || p0<b0 || r0!=IOSurfaceGetBytesPerRow(s) ||
-           IOSurfaceGetWidthOfPlane(s,0)!=IOSurfaceGetWidth(s) || IOSurfaceGetHeightOfPlane(s,0)!=IOSurfaceGetHeight(s))
-            REFUSE("interface: planar IOSurface textures are not implemented (%#x, %zu planes)",surface_format,surface_planes);
-        surface_format='BGRA';     /* single linear plane: '&BGA' read and written as BGRA */
-        plane0_base=p0;            /* metadata may precede the pixels: rows start at plane 0 */
+        /* 2026-12-18: WidgetRenderer_Default's 352x352 '&BGA' surfaces (created with compression metadata,
+         * id 49/50 in boot-1352) reach backboardd's compositor where the plane-0 getters disagree with the
+         * surface (plane0 getter can be 0 cross-process): "no drawable: interface: planar IOSurface textures
+         * are not implemented (0x26424741, 1 planes)" every widget frame, so widgets stay on "Waiting...".
+         * A '&BGA' surface has ONE linear BGRA plane: when the plane getters are inconsistent, fall back to the
+         * surface base and surface geometry and say so (first 8). Any other multi-plane layout is still refused. */
+        bool bga_fallback=false;
+        if(surface_planes==1 && surface_format==0x26424741u) {
+            if(!p0 || p0<b0 || r0!=IOSurfaceGetBytesPerRow(s) ||
+               IOSurfaceGetWidthOfPlane(s,0)!=IOSurfaceGetWidth(s) || IOSurfaceGetHeightOfPlane(s,0)!=IOSurfaceGetHeight(s)) {
+                static unsigned told_fb;
+                if(told_fb++<8)fprintf(stderr,"SweetNativeMetal: IOSurface %u &BGA plane mismatch: p0 %p base %p r0 %zu bpr %zu w0 %zu/%zu h0 %zu/%zu -> using base\n",
+                    IOSurfaceGetID(s),(void *)p0,(void *)b0,r0,IOSurfaceGetBytesPerRow(s),
+                    IOSurfaceGetWidthOfPlane(s,0),IOSurfaceGetWidth(s),IOSurfaceGetHeightOfPlane(s,0),IOSurfaceGetHeight(s));
+                if(!p0 || p0<b0)p0=b0;
+                bga_fallback=true;
+            }
+        }
+        if(bga_fallback) {
+            surface_format='BGRA';
+            plane0_base=p0;
+        } else {
+            if(surface_planes!=1 || surface_format!=0x26424741u || !p0 || p0<b0 || r0!=IOSurfaceGetBytesPerRow(s) ||
+               IOSurfaceGetWidthOfPlane(s,0)!=IOSurfaceGetWidth(s) || IOSurfaceGetHeightOfPlane(s,0)!=IOSurfaceGetHeight(s))
+                REFUSE("interface: planar IOSurface textures are not implemented (%#x, %zu planes)",surface_format,surface_planes);
+            surface_format='BGRA';     /* single linear plane: '&BGA' read and written as BGRA */
+            plane0_base=p0;            /* metadata may precede the pixels: rows start at plane 0 */
+        }
     }
     size_t width=IOSurfaceGetWidth(s),height=IOSurfaceGetHeight(s),pitch=IOSurfaceGetBytesPerRow(s);
     if(plane_width) {width=plane_width;height=plane_height;pitch=plane_pitch;}   /* a YCbCr plane */
