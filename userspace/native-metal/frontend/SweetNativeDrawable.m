@@ -132,11 +132,18 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *device,void *surf
         if(surface_planes==1 && surface_format==0x26424741u) {
             if(!p0 || p0<b0 || r0!=IOSurfaceGetBytesPerRow(s) ||
                IOSurfaceGetWidthOfPlane(s,0)!=IOSurfaceGetWidth(s) || IOSurfaceGetHeightOfPlane(s,0)!=IOSurfaceGetHeight(s)) {
+                /* WidgetRenderer_Default's surfaces: plane-0 row bytes 1536, surface row bytes 1408, alloc 606208
+                 * (= 1536*352 + 64 KiB). The plane's own row stride is the one the GPU must walk. */
+                size_t bw=IOSurfaceGetWidth(s),bh=IOSurfaceGetHeight(s);
+                size_t sb=IOSurfaceGetBytesPerRow(s),alloc=IOSurfaceGetAllocSize(s);
+                uintptr_t bb=b0&~(uintptr_t)16383,off=(p0&&p0>=bb)?(p0-bb):(b0-bb);
+                size_t bp=(r0>=sb && (r0&63)==0 && bh && off<alloc && r0<=(alloc-off)/bh)?r0:sb;
                 static unsigned told_fb;
-                if(told_fb++<8)fprintf(stderr,"SweetNativeMetal: IOSurface %u &BGA plane mismatch: p0 %p base %p r0 %zu bpr %zu w0 %zu/%zu h0 %zu/%zu -> using base\n",
-                    IOSurfaceGetID(s),(void *)p0,(void *)b0,r0,IOSurfaceGetBytesPerRow(s),
-                    IOSurfaceGetWidthOfPlane(s,0),IOSurfaceGetWidth(s),IOSurfaceGetHeightOfPlane(s,0),IOSurfaceGetHeight(s));
+                if(told_fb++<8)fprintf(stderr,"SweetNativeMetal: IOSurface %u &BGA plane mismatch: p0 %p base %p r0 %zu bpr %zu w0 %zu/%zu h0 %zu/%zu -> using base, pitch %zu\n",
+                    IOSurfaceGetID(s),(void *)p0,(void *)b0,r0,sb,
+                    IOSurfaceGetWidthOfPlane(s,0),bw,IOSurfaceGetHeightOfPlane(s,0),bh,bp);
                 if(!p0 || p0<b0)p0=b0;
+                plane_width=bw;plane_height=bh;plane_pitch=bp;
                 bga_fallback=true;
             }
         }

@@ -375,10 +375,14 @@ int surface_description(uint32_t id, struct redwood_drm_surface *out, IOSurfaceR
     // (frontend SweetNativeDrawable.m imports them as BGRA by the same rule); described as plane-less BGRA
     // whose rows start at plane 0. The pinned range still begins at the allocation's first page.
     uint64_t p0=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(s,0);
-    if (planes==1 && format==0x26424741u && p0 && p0>=pixel &&
-        IOSurfaceGetBytesPerRowOfPlane(s,0)==IOSurfaceGetBytesPerRow(s) &&
-        IOSurfaceGetWidthOfPlane(s,0)==IOSurfaceGetWidth(s) && IOSurfaceGetHeightOfPlane(s,0)==IOSurfaceGetHeight(s)) {
-        planes=0; format='BGRA'; pixel=p0;
+    if(planes==1 && format==0x26424741u && p0 && p0>=base && p0<base+bytes &&
+       IOSurfaceGetWidthOfPlane(s,0)==width && IOSurfaceGetHeightOfPlane(s,0)==height) {
+        /* backboardd's own surfaces have plane stride == surface pitch; WidgetRenderer_Default's
+         * 352x352 surfaces have plane row bytes 1536 vs surface pitch 1408 (alloc 1536*352 + 64 KiB):
+         * the plane's row stride is what the GPU must walk (SweetNativeDrawable.m uses the same rule). */
+        size_t r0=IOSurfaceGetBytesPerRowOfPlane(s,0);
+        if(r0!=pitch && r0>=pitch && (r0&63)==0 && height && r0<=(bytes-(p0-base))/height) pitch=r0;
+        if(r0==pitch || pitch==r0) { planes=0; format='BGRA'; pixel=p0; }
     }
     // iOS 26 wallpapers/photos: 8-bit bi-planar YCbCr ('420f'/'420v'). The whole allocation is one BO; the
     // frontend lays each plane over it at that plane's offset and pitch (SweetNativeDrawable.m), so the
