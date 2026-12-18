@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -96,9 +97,13 @@ struct Lock { Lock(){pthread_mutex_lock(&mutex);} ~Lock(){pthread_mutex_unlock(&
 static void perf_log(const char *fmt,...) {
     int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
     if(fd<0)return;
-    char buf[2048];va_list ap;va_start(ap,fmt);
-    int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
-    if(n>0) { if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
+    static char tag[96];
+    if(!tag[0])snprintf(tag,sizeof tag,"p=%s.%d ",getprogname(),(int)getpid());
+    char buf[2048];int at=snprintf(buf,sizeof buf,"%s",tag);if(at<0)at=0;
+    if(at>(int)sizeof buf-1)at=(int)sizeof buf-1;
+    va_list ap;va_start(ap,fmt);
+    int n=vsnprintf(buf+at,sizeof buf-(size_t)at,fmt,ap);va_end(ap);
+    if(n>0) { int total=at+n; if(total>(int)sizeof buf-1)total=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)total); (void)w; }
     close(fd);
 }
 uint64_t clock_ns() {
@@ -106,7 +111,7 @@ uint64_t clock_ns() {
     return uint64_t(now.tv_sec)*1000000000ull+now.tv_nsec;
 }
 struct Timings {
-    uint64_t began=0,submits=0,ibs=0,total=0,wait=0,cache=0,cache_bytes=0,ioctl=0;
+    uint64_t began=0,submits=0,ibs=0,total=0,wait=0,cache=0,cache_bytes=0,ioctl=0,ioctls=0;
 } timings;
 struct SubmitTiming {
     uint64_t began=clock_ns();
@@ -124,9 +129,9 @@ struct SubmitTiming {
             (unsigned long long)pool_hits,(unsigned long long)pool_misses,(unsigned long long)(pool_bytes>>20),
             (unsigned long long)state.cleans,(unsigned long long)state.clean_skips,
             (unsigned long long)state.gpu_use_marks,state.gpu_uses.size());
-        perf_log("t=%llu TX win=%llu sub=%llu ibs=%llu cpu_us=%llu ioctl_us=%llu cache_us=%llu wait_us=%llu pool=%llu/%llu cleans=%llu skips=%llu inuse_marks=%llu inuse_now=%zu backoff=%llu\n",
+        perf_log("t=%llu TX win=%llu sub=%llu ioctls=%llu ibs=%llu cpu_us=%llu ioctl_us=%llu cache_us=%llu wait_us=%llu pool=%llu/%llu cleans=%llu skips=%llu inuse_marks=%llu inuse_now=%zu backoff=%llu\n",
             (unsigned long long)(now/1000000),(unsigned long long)((now-timings.began)/1000000),
-            (unsigned long long)timings.submits,(unsigned long long)timings.ibs,
+            (unsigned long long)timings.submits,(unsigned long long)timings.ioctls,(unsigned long long)timings.ibs,
             (unsigned long long)(timings.total/1000),(unsigned long long)(timings.ioctl/1000),
             (unsigned long long)(timings.cache/1000),
             (unsigned long long)(timings.wait/1000),
@@ -176,7 +181,7 @@ int call(uint32_t selector, const void *in, size_t n, void *out=nullptr, size_t 
     const uint64_t began=clock_ns();
     int e=error(IOConnectCallStructMethod(state.connection, selector, in, n,
                                          out, size?&actual:nullptr));
-    if(selector==NativeAdrenoMethodSubmitResources)timings.ioctl+=clock_ns()-began;
+    if(selector==NativeAdrenoMethodSubmitResources){timings.ioctl+=clock_ns()-began;++timings.ioctls;}
     return !e && actual!=size ? EPROTO : e;
 }
 uint64_t rounded(uint64_t value, uint64_t align=HostPage) {

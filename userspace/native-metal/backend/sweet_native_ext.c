@@ -1,45 +1,80 @@
 /* SPDX-License-Identifier: MIT
  * Included after air_metal.c; Gallium/NIR stay inside this library. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 static void native_perf_log(const char *fmt,...) {
    int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
    if(fd<0)return;
-   char buf[2048];va_list ap;va_start(ap,fmt);
-   int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
-   if(n>0){ if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
+   static char tag[96];
+   if(!tag[0])snprintf(tag,sizeof tag,"p=%s.%d ",getprogname(),(int)getpid());
+   char buf[2048];int at=snprintf(buf,sizeof buf,"%s",tag);if(at<0)at=0;
+   if(at>(int)sizeof buf-1)at=(int)sizeof buf-1;
+   va_list ap;va_start(ap,fmt);
+   int n=vsnprintf(buf+at,sizeof buf-(size_t)at,fmt,ap);va_end(ap);
+   if(n>0){ int total=at+n; if(total>(int)sizeof buf-1)total=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)total); (void)w; }
    close(fd);
 }
 
 static uint64_t native_now_ns(void);
-/* Per-window shader histogram: which fragment entry points are drawing and how many pixels. */
-struct native_pass_slot { const char *key; char name[64]; unsigned calls; unsigned long long px; };
-static struct native_pass_slot native_passes[64];
+/* Per-window shader histogram keyed by the full fragment entry point name. */
+struct native_pass_slot { char name[64]; unsigned calls; unsigned long long px; };
+static struct native_pass_slot native_passes[128];
+static unsigned native_name_hash(const char *s)
+{
+   unsigned h=2166136261u;
+   while(*s) { h^=(unsigned char)*s++; h*=16777619u; }
+   return h;
+}
 static void native_pass_note(const char *name,unsigned w,unsigned h)
 {
    if(!name)return;
-   unsigned idx=(unsigned)((((uintptr_t)name)>>4)+(((uintptr_t)name)>>12))&63u;
-   for(unsigned i=0;i<64;i++) {
-      struct native_pass_slot *p=&native_passes[(idx+i)&63u];
-      if(!p->key || !strcmp(p->name,name)) {
-         if(!p->key) { p->key=name; snprintf(p->name,sizeof p->name,"%s",name); }
-         p->calls++; p->px+=(unsigned long long)w*h; return;
-      }
+   unsigned idx=native_name_hash(name)&127u;
+   for(unsigned i=0;i<128;i++) {
+      struct native_pass_slot *p=&native_passes[(idx+i)&127u];
+      if(!p->name[0]) { snprintf(p->name,sizeof p->name,"%s",name); p->calls=1; p->px=(unsigned long long)w*h; return; }
+      if(!strcmp(p->name,name)) { p->calls++; p->px+=(unsigned long long)w*h; return; }
    }
 }
 static void native_pass_log(void)
 {
-   struct native_pass_slot *order[64]; unsigned n=0;
-   for(unsigned i=0;i<64;i++) if(native_passes[i].key && native_passes[i].calls) order[n++]=&native_passes[i];
+   struct native_pass_slot *order[128]; unsigned n=0;
+   for(unsigned i=0;i<128;i++) if(native_passes[i].name[0] && native_passes[i].calls) order[n++]=&native_passes[i];
    for(unsigned i=0;i<n;i++) for(unsigned j=i+1;j<n;j++)
       if(order[j]->px>order[i]->px) { struct native_pass_slot *t=order[i]; order[i]=order[j]; order[j]=t; }
-   char buf[1400]; size_t at=0; at+=snprintf(buf+at,sizeof buf-at,"PASSES");
-   for(unsigned i=0;i<n && i<8 && at<sizeof buf-80;i++)
+   char buf[1500]; size_t at=0; at+=snprintf(buf+at,sizeof buf-at,"PASSES");
+   for(unsigned i=0;i<n && i<12 && at<sizeof buf-70;i++)
       at+=snprintf(buf+at,sizeof buf-at," %s=%u/%.2fMpx",order[i]->name,order[i]->calls,order[i]->px/1048576.0);
    if(at<sizeof buf-1) { buf[at++]='\n'; buf[at]=0; native_perf_log("t=%llu %s",(unsigned long long)(native_now_ns()/1000000),buf); }
    memset(native_passes,0,sizeof native_passes);
 }
+/* Optional skip list: /var/local/sweet-skip-shaders holds fragment entry point names (whitespace or comma
+ * separated) whose draws are dropped, e.g. luma_boost_lph. Read once per process; restart backboardd to reload. */
+static char native_skip_buf[512];
+static int native_skip_loaded;
+static int native_should_skip(const char *name)
+{
+   if(!native_skip_loaded) {
+      native_skip_loaded=1;
+      FILE *f=fopen("/var/local/sweet-skip-shaders","r");
+      if(f) { size_t n=fread(native_skip_buf,1,sizeof native_skip_buf-1,f); native_skip_buf[n]=0; fclose(f); }
+   }
+   if(!name || !native_skip_buf[0]) return 0;
+   const char *p=native_skip_buf;
+   while(*p) {
+      while(*p==' '||*p=='\t'||*p=='\n'||*p=='\r'||*p==',') p++;
+      const char *e=p;
+      while(*e && *e!=' ' && *e!='\t' && *e!='\n' && *e!='\r' && *e!=',') e++;
+      size_t l=(size_t)(e-p);
+      if(l && strlen(name)==l && !strncmp(name,p,l)) return 1;
+      p=e;
+   }
+   return 0;
+}
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdlib.h>
 unsigned rwa_native_abi(void) { return SWEET_NATIVE_METAL_ABI; }
 struct rwa_library {
    void *ctx;

@@ -699,7 +699,7 @@ pass_leaves(nir_call_instr *call, unsigned *idx, const struct air_val *v)
     s=replace(s,'#define RWA_FENCE_TIMEOUT_NS 2000000000ull','#define RWA_FENCE_TIMEOUT_NS 20000000000ull')
     s=replace(s,'"the GPU did not finish the %s within two seconds. Anything in "',
                 '"the GPU did not finish the %s within twenty seconds. Anything in "')
-    s=replace(s,'#include "air_metal.h"','#include "sweet_native_ext.h"\n#include "util/u_framebuffer.h"\n#include <math.h>\n#include <time.h>\n#include "util/u_upload_mgr.h"\nstatic void native_pass_note(const char *, unsigned, unsigned);')
+    s=replace(s,'#include "air_metal.h"','#include "sweet_native_ext.h"\n#include "util/u_framebuffer.h"\n#include <math.h>\n#include <time.h>\n#include "util/u_upload_mgr.h"\nstatic void native_pass_note(const char *, unsigned, unsigned);\nstatic int native_should_skip(const char *);')
     s=replace(s,'#include "nir_air.h"','#include "nir_air.h"\n#include "air_live_resources.inc"\n#include "air_stage_link.inc"\n#include "air_vertex_exports.inc"')
     # Metal ALWAYS enables primitive restart for indexed strip draws (0xFFFF /
     # 0xFFFFFFFF), the donor turned it off ("Metal has no restart index"). The
@@ -1121,6 +1121,7 @@ bind_stage(''')
          device->native_bc=blend_color;device->native_bc_valid=true;
       }
    }''')
+    s=replace(s,'   if (!draw) {\n      say(why, why_size, "a draw with no description");\n      return -1;\n   }','   if (!draw) {\n      say(why, why_size, "a draw with no description");\n      return -1;\n   }\n   if (native_should_skip(fname))\n      return 0;')
     # Per-window fragment histogram for tuning (pass name, draws, pixels)
     s=replace(s,'   /* Everything each stage declares has to be bound, the same check a dispatch makes. */',
         '   { unsigned pw=w, ph=h; if(draw->native_flags&2) { pw=MIN2(draw->native_scissor[2],w); ph=MIN2(draw->native_scissor[3],h); }\n'
@@ -1332,6 +1333,7 @@ def adapt_frontend(donor):
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <math.h>
 
 static bool native_async_commits(void);
@@ -1341,9 +1343,13 @@ static void native_perf_log_line(const char *fmt,...)
 {
     int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
     if(fd<0)return;
-    char buf[1024];va_list ap;va_start(ap,fmt);
-    int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
-    if(n>0) { if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
+    static char tag[96];
+    if(!tag[0])snprintf(tag,sizeof tag,"p=%s.%d ",getprogname(),(int)getpid());
+    char buf[1024];int at=snprintf(buf,sizeof buf,"%s",tag);if(at<0)at=0;
+    if(at>(int)sizeof buf-1)at=(int)sizeof buf-1;
+    va_list ap;va_start(ap,fmt);
+    int n=vsnprintf(buf+at,sizeof buf-(size_t)at,fmt,ap);va_end(ap);
+    if(n>0) { int total=at+n; if(total>(int)sizeof buf-1)total=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)total); (void)w; }
     close(fd);
 }
 static void native_completion_enqueue(id commandBuffer,struct rwa_device *device,uint64_t fence);
