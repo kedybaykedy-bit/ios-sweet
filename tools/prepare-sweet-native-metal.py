@@ -699,7 +699,7 @@ pass_leaves(nir_call_instr *call, unsigned *idx, const struct air_val *v)
     s=replace(s,'#define RWA_FENCE_TIMEOUT_NS 2000000000ull','#define RWA_FENCE_TIMEOUT_NS 20000000000ull')
     s=replace(s,'"the GPU did not finish the %s within two seconds. Anything in "',
                 '"the GPU did not finish the %s within twenty seconds. Anything in "')
-    s=replace(s,'#include "air_metal.h"','#include "sweet_native_ext.h"\n#include "util/u_framebuffer.h"\n#include <math.h>\n#include <time.h>\n#include "util/u_upload_mgr.h"')
+    s=replace(s,'#include "air_metal.h"','#include "sweet_native_ext.h"\n#include "util/u_framebuffer.h"\n#include <math.h>\n#include <time.h>\n#include "util/u_upload_mgr.h"\nstatic void native_pass_note(const char *, unsigned, unsigned);')
     s=replace(s,'#include "nir_air.h"','#include "nir_air.h"\n#include "air_live_resources.inc"\n#include "air_stage_link.inc"\n#include "air_vertex_exports.inc"')
     # Metal ALWAYS enables primitive restart for indexed strip draws (0xFFFF /
     # 0xFFFFFFFF), the donor turned it off ("Metal has no restart index"). The
@@ -1121,6 +1121,9 @@ bind_stage(''')
          device->native_bc=blend_color;device->native_bc_valid=true;
       }
    }''')
+    # Per-window fragment histogram for tuning (pass name, draws, pixels)
+    s=replace(s,'   /* Everything each stage declares has to be bound, the same check a dispatch makes. */',
+        '   native_pass_note(fname, w, h);\n   /* Everything each stage declares has to be bound, the same check a dispatch makes. */')
     # Cull/fill are explicitly checked by frontend; don't silently ignore them.
     s+='\n#include "sweet_native_ext.c"\n'
     p.write_text(s)
@@ -1152,6 +1155,12 @@ static NSString *commandBuffer_label_of(id commandBuffer)
 {
     return [commandBuffer respondsToSelector:@selector(label)] ? [commandBuffer label] : nil;
 }
+static bool native_fast_wait(void)
+{
+    static int on=-1;
+    if(on<0) on=access("/var/local/sweet-native-fast-wait",F_OK)==0;
+    return on==1;
+}
 static void native_completion_finish(struct native_completion *item)
 {
     @autoreleasepool {
@@ -1181,8 +1190,10 @@ static void native_completion_finish(struct native_completion *item)
             rc=rwa_command_poll(item->device,item->fence,give_up,why,sizeof why);
             native_completion_stats.polls++;
             if(rc!=1)break;
-            usleep(pause);
-            if(pause<2000)pause*=2;
+            if(!native_fast_wait()) {
+                usleep(pause);
+                if(pause<2000)pause*=2;
+            }
         }
         if(slow && !rc)
             rw_print("command buffer completion: fence %llu finished after %llu ms\n",
@@ -1236,15 +1247,6 @@ static void native_completion_finish(struct native_completion *item)
  * before the completed handlers, once the fence has retired. /var/local/sweet-native-early-scheduled restores
  * delivery at submission.
  */
-static void native_perf_log_line(const char *fmt,...)
-{
-    int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
-    if(fd<0)return;
-    char buf[1024];va_list ap;va_start(ap,fmt);
-    int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
-    if(n>0) { if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
-    close(fd);
-}
 static bool native_late_scheduled(void)
 {
     static int on=-1;
@@ -1333,6 +1335,15 @@ def adapt_frontend(donor):
 static bool native_async_commits(void);
 static bool native_late_scheduled(void);
 static unsigned long long native_late_scheduled_handlers;
+static void native_perf_log_line(const char *fmt,...)
+{
+    int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
+    if(fd<0)return;
+    char buf[1024];va_list ap;va_start(ap,fmt);
+    int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
+    if(n>0) { if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
+    close(fd);
+}
 static void native_completion_enqueue(id commandBuffer,struct rwa_device *device,uint64_t fence);
 static _Atomic unsigned long long native_wait_until_completed;
 

@@ -984,7 +984,9 @@ extern "C" int sweet_transport_poll_fence(uint64_t fence) {
         if(!fence || fence<=state.completed){retire_dirty(state.completed);return 0;}
         connection=state.connection;
     }
-    NativeAdrenoAbiWaitFence req{fence,0};
+    static int fast_wait=-1;
+    if(fast_wait<0) fast_wait=access("/var/local/sweet-native-fast-wait",F_OK)==0;
+    NativeAdrenoAbiWaitFence req{fence,fast_wait?1000000ull:0ull};
     int e=error(IOConnectCallStructMethod(connection,NativeAdrenoMethodWaitFence,&req,sizeof req,nullptr,nullptr));
     if(e)return e;
     Lock lock;

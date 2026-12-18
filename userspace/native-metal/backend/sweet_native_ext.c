@@ -8,6 +8,35 @@ static void native_perf_log(const char *fmt,...) {
    if(n>0){ if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
    close(fd);
 }
+
+static uint64_t native_now_ns(void);
+/* Per-window shader histogram: which fragment entry points are drawing and how many pixels. */
+struct native_pass_slot { const char *key; char name[64]; unsigned calls; unsigned long long px; };
+static struct native_pass_slot native_passes[64];
+static void native_pass_note(const char *name,unsigned w,unsigned h)
+{
+   if(!name)return;
+   unsigned idx=(unsigned)((((uintptr_t)name)>>4)+(((uintptr_t)name)>>12))&63u;
+   for(unsigned i=0;i<64;i++) {
+      struct native_pass_slot *p=&native_passes[(idx+i)&63u];
+      if(!p->key || p->key==name || !strcmp(p->name,name)) {
+         if(!p->key) { p->key=name; snprintf(p->name,sizeof p->name,"%s",name); }
+         p->calls++; p->px+=(unsigned long long)w*h; return;
+      }
+   }
+}
+static void native_pass_log(void)
+{
+   struct native_pass_slot *order[64]; unsigned n=0;
+   for(unsigned i=0;i<64;i++) if(native_passes[i].key && native_passes[i].calls) order[n++]=&native_passes[i];
+   for(unsigned i=0;i<n;i++) for(unsigned j=i+1;j<n;j++)
+      if(order[j]->px>order[i]->px) { struct native_pass_slot *t=order[i]; order[i]=order[j]; order[j]=t; }
+   char buf[1400]; size_t at=0; at+=snprintf(buf+at,sizeof buf-at,"PASSES");
+   for(unsigned i=0;i<n && i<8 && at<sizeof buf-80;i++)
+      at+=snprintf(buf+at,sizeof buf-at," %s=%u/%.2fMpx",order[i]->name,order[i]->calls,order[i]->px/1048576.0);
+   if(at<sizeof buf-1) { buf[at++]='\n'; buf[at]=0; native_perf_log("t=%llu %s",(unsigned long long)(native_now_ns()/1000000),buf); }
+   memset(native_passes,0,sizeof native_passes);
+}
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -231,6 +260,7 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
          (unsigned long long)(d->native_upload_ns/1000),(unsigned long long)d->native_upload_bytes);
       fprintf(stderr,"SweetNativeMetal: bounded constant uploads count=%llu avoided_bytes=%llu\n",
          (unsigned long long)d->native_uniform_trimmed,(unsigned long long)d->native_uniform_trim_bytes);
+      native_pass_log();
       d->native_uniform_trimmed=d->native_uniform_trim_bytes=0;
       d->native_upload_hits=d->native_upload_misses=d->native_upload_ns=d->native_upload_bytes=0;
       d->native_cb_ns=d->native_views_ns=d->native_images_ns=d->native_samplers_ns=d->native_binding_reused=0;
