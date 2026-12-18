@@ -14,6 +14,8 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -90,6 +92,15 @@ std::vector<Buffer> pool;
 uint64_t pool_bytes=0, pool_hits=0, pool_misses=0;
 pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 struct Lock { Lock(){pthread_mutex_lock(&mutex);} ~Lock(){pthread_mutex_unlock(&mutex);} };
+// Live perf log for tuning: /var/local/sweet-perf.log is pre-created 0666; backboardd runs as mobile.
+static void perf_log(const char *fmt,...) {
+    int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
+    if(fd<0)return;
+    char buf[2048];va_list ap;va_start(ap,fmt);
+    int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
+    if(n>0) { if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
+    close(fd);
+}
 uint64_t clock_ns() {
     timespec now{};clock_gettime(CLOCK_MONOTONIC_RAW,&now);
     return uint64_t(now.tv_sec)*1000000000ull+now.tv_nsec;
@@ -113,6 +124,16 @@ struct SubmitTiming {
             (unsigned long long)pool_hits,(unsigned long long)pool_misses,(unsigned long long)(pool_bytes>>20),
             (unsigned long long)state.cleans,(unsigned long long)state.clean_skips,
             (unsigned long long)state.gpu_use_marks,state.gpu_uses.size());
+        perf_log("TX win=%llu sub=%llu ibs=%llu cpu_us=%llu ioctl_us=%llu cache_us=%llu fence_us=%llu wait_us=%llu pool=%llu/%llu cleans=%llu skips=%llu inuse_marks=%llu inuse_now=%zu backoff=%llu\n",
+            (unsigned long long)((now-timings.began)/1000000),
+            (unsigned long long)timings.submits,(unsigned long long)timings.ibs,
+            (unsigned long long)(timings.total/1000),(unsigned long long)(timings.ioctl/1000),
+            (unsigned long long)(timings.cache/1000),(unsigned long long)(timings.fence/1000),
+            (unsigned long long)(timings.wait/1000),
+            (unsigned long long)pool_hits,(unsigned long long)pool_misses,
+            (unsigned long long)state.cleans,(unsigned long long)state.clean_skips,
+            (unsigned long long)state.gpu_use_marks,state.gpu_uses.size(),
+            (unsigned long long)state.busy_backoffs);
         if(state.shadow_fills || state.shadow_waits)
             fprintf(stderr,"SweetNativeMetal: shadow surfaces refilled=%llu bytes=%llu gpu_waits=%llu\n",
                 (unsigned long long)state.shadow_fills,(unsigned long long)state.shadow_fill_bytes,
@@ -122,6 +143,7 @@ struct SubmitTiming {
             char fb[1024];size_t len=sizeof fb-1;
             if(sysctlbyname("kern.sweet_fb",fb,&len,nullptr,0)==0) {
                 fb[len<sizeof fb?len:sizeof fb-1]=0;
+                perf_log("FB %s\n",fb);
                 const char *tail=strstr(fb,"copy_us=");
                 if(tail)fprintf(stderr,"SweetNativeMetal: sweet_fb %s",tail);
             }

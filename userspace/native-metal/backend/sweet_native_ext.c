@@ -1,6 +1,16 @@
 /* SPDX-License-Identifier: MIT
  * Included after air_metal.c; Gallium/NIR stay inside this library. */
+static void native_perf_log(const char *fmt,...) {
+   int fd=open("/var/local/sweet-perf.log",O_WRONLY|O_APPEND|O_CREAT,0666);
+   if(fd<0)return;
+   char buf[2048];va_list ap;va_start(ap,fmt);
+   int n=vsnprintf(buf,sizeof buf,fmt,ap);va_end(ap);
+   if(n>0){ if(n>(int)sizeof buf-1)n=sizeof buf-1; ssize_t w=write(fd,buf,(size_t)n); (void)w; }
+   close(fd);
+}
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 unsigned rwa_native_abi(void) { return SWEET_NATIVE_METAL_ABI; }
 struct rwa_library {
    void *ctx;
@@ -184,6 +194,15 @@ static int native_command_end(struct rwa_device *d,uint64_t *submitted,char *why
    uint64_t ended=native_now_ns();
    d->native_finish_ns+=ended-encoded;d->native_command_count++;
    if(ended-d->native_window_ns>=5000000000ull) {
+      native_perf_log("FE win=%llu cmd=%llu draws=%llu enc_us=%llu draw_us=%llu fin_us=%llu phases=%llu/%llu/%llu/%llu uploads=%llu/%llu/%llu\n",
+         (unsigned long long)((ended-d->native_window_ns)/1000000),
+         (unsigned long long)d->native_command_count,(unsigned long long)d->native_draw_count,
+         (unsigned long long)(d->native_encode_ns/1000),(unsigned long long)(d->native_draw_ns/1000),
+         (unsigned long long)(d->native_finish_ns/1000),
+         (unsigned long long)(d->native_phase_ns[0]/1000),(unsigned long long)(d->native_phase_ns[1]/1000),
+         (unsigned long long)(d->native_phase_ns[2]/1000),(unsigned long long)(d->native_phase_ns[3]/1000),
+         (unsigned long long)d->native_upload_hits,(unsigned long long)d->native_upload_misses,
+         (unsigned long long)(d->native_upload_ns/1000));
       fprintf(stderr,"SweetNativeMetal: frontend window_ms=%llu commands=%llu draws=%llu encode_us=%llu draw_us=%llu finish_us=%llu\n",
          (unsigned long long)((ended-d->native_window_ns)/1000000),
          (unsigned long long)d->native_command_count,(unsigned long long)d->native_draw_count,
