@@ -2028,6 +2028,16 @@ def adapt_level_views(donor, frontend):
    level += texture->native_base_level;   /* 26c views */
    layer += texture->native_base_layer;
 ''')
+    # CoreImage (iconservicesagent) calls the one-argument view method; it returned nil
+    # silently and CoreImage inserted it into an array -> NSInvalidArgumentException crash
+    # (no icons when the cache misses, e.g. at another canvas size). Forward it to the
+    # adapted 4-argument view, which handles whole-texture twins and logs refusals.
+    s=replace(s,'- (id)newTextureViewWithPixelFormat:(NSUInteger)format { (void)format; return nil; }',
+        '- (id)newTextureViewWithPixelFormat:(NSUInteger)format {\n'
+        '\tNSRange lv = NSMakeRange(0, _shape.mip_levels ? _shape.mip_levels : 1);\n'
+        '\tNSRange sl = NSMakeRange(0, _shape.array_length ? _shape.array_length : 1);\n'
+        '\treturn [self newTextureViewWithPixelFormat:format textureType:_shape.type levels:lv slices:sl];\n'
+        '}')
     p.write_text(s)
     s=frontend.read_text()
     s=replace(s,'\tstatic unsigned refused;\n','''	/* 26c: a level/slice range in the same format (QuartzCore's blur reads and renders single mip levels) */
