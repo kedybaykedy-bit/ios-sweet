@@ -160,6 +160,30 @@ should_defer(struct fd_submit *submit)
    if (!use_fence_fd && should_defer(submit)) {''')
     p.write_text(s)
 
+def adapt_import_pitch(mesa):
+    # 26c3: 640x1386 RenderBox creates 87x87 RGhA (RGBA16F) IOSurfaces with bytesPerRow 704
+    # (64-byte aligned). fd_resource_from_handle assumed 128-byte alignment for 8-byte texels
+    # (pitchalign = cpp_shift + log2(gmem_align_w)), so import failed and the CoreImage/RenderBox
+    # texture was nil -> iconservicesagent insertObject:nil crash. Accept the alignment the
+    # imported IOSurface pitch actually has (>=64 bytes; transport already pads non-64 pitches
+    # through a shadow BO). With FD_MESA_DEBUG=sysmem the render target is linear, not GMEM.
+    p=mesa/'src/gallium/drivers/freedreno/freedreno_resource.c';text=p.read_text()
+    old="""   if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
+       fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
+      goto fail;"""
+    new="""   if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp))
+      goto fail;
+   /* Sweet: IOSurface linear pitches are 64-byte aligned (MINISURF_ROW_ALIGN), not
+    * always 16-pixel aligned (87x87 RGBA16F: 704 bytes vs 768). Lower the assumed
+    * alignment to what the imported pitch actually has. */
+   while (rsc->layout.pitchalign > 0 &&
+          (rsc->layout.pitch0 & ((1u << rsc->layout.pitchalign) - 1)))
+      rsc->layout.pitchalign--;
+   if (fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
+      goto fail;"""
+    if text.count(old)!=1:raise SystemExit('fd_resource_from_handle pitch check changed')
+    p.write_text(text.replace(old,new))
+
 def adapt_disk_cache(mesa):
     # 26c: the donor turns the ir3 disk cache off on Apple (no GNU build id in a Mach-O library), so every shader variant was compiled
     # on backboardd's render thread at its first draw after each start (spindump timeline: ir3/NIR/SHA1 inside 30-100 ms render stretches).
@@ -280,6 +304,7 @@ def prepare_mesa(donor,archive):
         with (donor/'tools/mesa'/name).open('rb') as patch:
             run('patch','--batch','--forward','--fuzz=0','-p1',cwd=mesa,stdin=patch)
     adapt_submit_merging(mesa)
+    adapt_import_pitch(mesa)
     adapt_tex_prefetch(mesa)
     adapt_disk_cache(mesa)
     adapt_shader_bo_null_check(mesa)
