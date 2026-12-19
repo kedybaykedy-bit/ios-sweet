@@ -225,6 +225,49 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *device,void *surf
 #undef REFUSE
 }
 
+/* 26c2: some CoreImage/RenderBox RGBA16F IOSurfaces (87x87 RGhA at 640, pitch 704) are only
+ * 64-byte row aligned; Adreno 618 linear imports need 128 bytes for 8-byte texels (Mesa
+ * fd_resource_from_handle pitchalign = cpp_shift + log2(gmem_align_w) = 7). Make a padded
+ * copy with the needed alignment (same pixels, rows padded with zeros) and import that.
+ * The caller attaches the padded surface to the returned texture, so -iosurface answers it. */
+void *rwd_surface_padded(void *surface, unsigned align)
+{
+    IOSurfaceRef s = (IOSurfaceRef)surface;
+    if (!s || !align || (align & (align - 1))) return NULL;
+    size_t w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s), bpr = IOSurfaceGetBytesPerRow(s);
+    uint32_t pf = IOSurfaceGetPixelFormat(s);
+    if (!w || !h || !bpr || (bpr % align) == 0) return NULL;
+    size_t nb = (bpr + align - 1) & ~(size_t)(align - 1);
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!d) return NULL;
+    int iw = (int)w, ih = (int)h, ib = (int)nb;
+    unsigned ip = pf;
+    CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &iw);
+    if (n) { CFDictionarySetValue(d, kIOSurfaceWidth, n); CFRelease(n); }
+    n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ih);
+    if (n) { CFDictionarySetValue(d, kIOSurfaceHeight, n); CFRelease(n); }
+    n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ib);
+    if (n) { CFDictionarySetValue(d, kIOSurfaceBytesPerRow, n); CFRelease(n); }
+    n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ip);
+    if (n) { CFDictionarySetValue(d, kIOSurfacePixelFormat, n); CFRelease(n); }
+    IOSurfaceRef dst = IOSurfaceCreate(d);
+    CFRelease(d);
+    if (!dst) return NULL;
+    if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        if (IOSurfaceLock(dst, 0, NULL) == kIOReturnSuccess) {
+            const uint8_t *src = (const uint8_t *)IOSurfaceGetBaseAddress(s);
+            uint8_t *out = (uint8_t *)IOSurfaceGetBaseAddress(dst);
+            if (src && out) for (size_t y = 0; y < h; y++) memcpy(out + y * nb, src + y * bpr, bpr);
+            IOSurfaceUnlock(dst, 0, NULL);
+        }
+        IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    }
+    fprintf(stderr, "SweetNativeMetal: padded IOSurface %zux%zu %#x pitch %zu -> %zu (id %u -> %u)\n",
+            w, h, pf, bpr, nb, IOSurfaceGetID(s), IOSurfaceGetID(dst));
+    return dst;
+}
+
 /* 26b9b: CoreAnimation reaches a YCbCr plane through a texture view of the Metal format 500 texture it made from
  * the surface ("a texture view is not implemented" -> chroma missing, wallpaper and app snapshots wrong). The
  * device frontend asks this for the plane's size and imports that plane again as its own texture. */

@@ -1745,6 +1745,28 @@ static _Atomic unsigned long long native_wait_until_completed;
     end=s.index('\n}',begin)
     s=s[:begin]+'''    RedwoodMetalTexture *result=[[RedwoodMetalTexture alloc] initWithRedwoodDevice:self texture:texture shape:&shape];
     [result nativeAttachSurface:s];return result;'''+s[end:]
+    # 26c2: pitch-misaligned IOSurface (87x87 RGhA pitch 704, Adreno needs 128-byte rows):
+    # import a padded copy and answer -iosurface with it.
+    s=replace(s,'''	if (texture == NULL) {
+		RW_AGAIN("no drawable: %s\\n", why);
+		return nil;
+	}''','''	void *padded_surface = NULL;
+	if (texture == NULL) {
+		extern void *rwd_surface_padded(void *, unsigned);
+		padded_surface = rwd_surface_padded(s, shape.pixel_format == 115 ? 128 : 64);
+		if (padded_surface) {
+			texture = rwd_texture_for_surface(_mesa, padded_surface, p,
+				(const struct rwd_texture_shape *)&shape, &took, why, sizeof(why));
+			if (texture != NULL) s = padded_surface;
+			else { CFRelease(padded_surface); padded_surface = NULL; }
+		}
+	}
+	if (texture == NULL) {
+		RW_AGAIN("no drawable: %s\\n", why);
+		return nil;
+	}''')
+    s=replace(s,'''    [result nativeAttachSurface:s];return result;''',
+        '''    [result nativeAttachSurface:s];if (padded_surface) CFRelease(padded_surface);return result;''')
     at=s.index('+ (void)load',s.index('@implementation RedwoodMetalTexture'))
     s=s[:at]+'''- (void)nativeAttachSurface:(void *)surface {
     if(_nativeSurface)CFRelease(_nativeSurface);
