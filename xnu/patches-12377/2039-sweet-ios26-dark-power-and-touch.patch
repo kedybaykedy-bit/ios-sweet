@@ -1,0 +1,156 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 9c1b220..e84a101 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -184,6 +184,15 @@ extern "C" processor_t thread_bind(processor_t);
+ #define SWEET_OSM_XO_KHZ        19200u
+ #define SWEET_OSM_GPLL0_KHZ     300000u
+ 
++/* 2039: dark-clock state for A55 (domain 0), A76 (domain 1) and L3 (domain 2), matching iOS 16 0200 + 0247. */
++static struct {
++	volatile uint32_t *osm;
++	unsigned bright_row, dark_row;
++	uint32_t bright_khz, dark_khz;
++	bool ready;
++} sweet_dark_dom[3];
++static const uint32_t sweet_dark_target_khz[3] = { 1248000u, 652800u, 652800u };
++
+ /* 64 dependent adds per iteration: one per cycle on both A55 and A76. */
+ static uint64_t
+ sweet_cpu_measure_khz(void)
+@@ -261,6 +270,23 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+ 	} else {
+ 		IOLog("SWEET CPUFREQ: domain %u no write (mode=%d best=%u rows=%u)\n", domain, mode, best, rows);
+ 	}
++	if (domain < 3 && rows > 0) {
++		unsigned brow = (mode == 1 && best < rows) ? best : (state < rows ? state : 0);
++		unsigned drow = 0;
++		for (unsigned i = 0; i < rows; i++) {
++			if (khz[i] <= sweet_dark_target_khz[domain]) {
++				drow = i;
++			}
++		}
++		sweet_dark_dom[domain].osm = osm;
++		sweet_dark_dom[domain].bright_row = brow;
++		sweet_dark_dom[domain].dark_row = drow;
++		sweet_dark_dom[domain].bright_khz = khz[brow];
++		sweet_dark_dom[domain].dark_khz = khz[drow];
++		sweet_dark_dom[domain].ready = true;
++		IOLog("SWEET CPUFREQ: domain %u dark lut %u = %u kHz (bright lut %u = %u kHz)\n",
++		    domain, drow, khz[drow], brow, khz[brow]);
++	}
+ 	thread_bind(PROCESSOR_NULL);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -298,15 +322,21 @@ sweet_cpufreq_start(const ml_topology_info_t *topology)
+ }
+ 
+ /*
+- * 0200 dark clocks: their OSM half (row switch while the display is off) is not in the 2000 port; sweet_dark.c
+- * still calls this hook, which does nothing for now.
++ * 2039: switch A55, A76 and L3 OSM performance states down while the display is dark, and back up on wake.
+  */
+ extern "C" void sweet_cpufreq_dark(int dark);
+ 
+ void
+ sweet_cpufreq_dark(int dark)
+ {
+-	(void)dark;
++	for (unsigned d = 0; d < 3; d++) {
++		if (!sweet_dark_dom[d].ready || sweet_dark_dom[d].dark_row == sweet_dark_dom[d].bright_row) {
++			continue;
++		}
++		sweet_dark_dom[d].osm[SWEET_OSM_PERF_STATE / 4] =
++		    dark ? sweet_dark_dom[d].dark_row : sweet_dark_dom[d].bright_row;
++	}
++	__builtin_arm_dsb(DSB_SY);
+ }
+ 
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b267a31..9f1d402 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -584,9 +584,12 @@ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ #define SWEET_DCS_BL_MIN        8u
+ #define SWEET_DCS_BL_MAX        2047u
+ static volatile uint32_t *sweet_dcs_dsi;
+ static thread_call_t sweet_dcs_call;
+-static uint32_t sweet_dcs_wanted, sweet_dcs_sent;
++static uint32_t sweet_dcs_wanted = 0xffffffffu, sweet_dcs_sent = 0xffffffffu;
++static uint32_t sweet_dcs_bright = 1024u;
+ static unsigned sweet_dcs_failures;
++extern "C" void sweet_dark_set(int dark);
++extern "C" int sweet_display_dark;
+ 
+ static int
+ sweet_dcs_send(uint32_t level)
+@@ -643,7 +646,7 @@ static void
+ sweet_dcs_apply(thread_call_param_t, thread_call_param_t)
+ {
+ 	const uint32_t level = __atomic_load_n(&sweet_dcs_wanted, __ATOMIC_ACQUIRE);
+-	if (level == 0 || level == sweet_dcs_sent || sweet_dcs_failures >= 4) {
++	if (level == 0xffffffffu || level == sweet_dcs_sent || sweet_dcs_failures >= 4) {
+ 		return;
+ 	}
+ 	if (sweet_dcs_send(level) != 0) {
+@@ -684,9 +687,22 @@ static void
+ sweet_dcs_request(uint32_t level4095)
+ {
+ 	const uint32_t level = SWEET_DCS_BL_MIN + (level4095 * (SWEET_DCS_BL_MAX - SWEET_DCS_BL_MIN)) / 4095u;
++	__atomic_store_n(&sweet_dcs_bright, level, __ATOMIC_RELEASE);
++	if (__atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE)) {
++		return;
++	}
+ 	__atomic_store_n(&sweet_dcs_wanted, level, __ATOMIC_RELEASE);
+ 	thread_call_enter(sweet_dcs_call);
+ }
++
++/* 2039: true zero AMOLED brightness (DCS 0x51 = 0) while display is off, restored immediately on wake. */
++static void
++sweet_dcs_blank(bool off)
++{
++	const uint32_t level = off ? 0u : __atomic_load_n(&sweet_dcs_bright, __ATOMIC_ACQUIRE);
++	__atomic_store_n(&sweet_dcs_wanted, level, __ATOMIC_RELEASE);
++	thread_call_enter(sweet_dcs_call);
++}
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -1188,7 +1204,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->fBlackDone = true;
+ 			fb->blackout();
+ 		}
+-		fb->armVsync(sender, nextUS);
++		if (fb->fBlackDone && __atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE)) {
++			sender->setTimeoutUS(100000u);  /* 2039: 10 Hz tick while dark instead of 60 Hz */
++		} else {
++			fb->armVsync(sender, nextUS);
++		}
+ 		return;
+ 	}
+ 	/* 2023: with the early copy the tick only takes a frame whose flip cannot make it spin in waitLatch() here */
+@@ -3466,7 +3486,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			if (fFB->fDcsBl) {
++				sweet_dcs_blank(off);
++			}
++			sweet_dark_set(off ? 1 : 0);
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index c586bf6..a2b9104 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -992,5 +992,7 @@ sweet_touch_init(void)
+ 	if (sweet_board_beryllium()) {
+ 		touch_poll_ms = 2;
++	} else {
++		touch_poll_ms = 5;      /* 2039: 200 Hz touch polling on sweet (GENI I2C); 0 Hz while dark */
+ 	}
+ 	(void)PE_parse_boot_argn("sweettouchms", &touch_poll_ms, sizeof(touch_poll_ms));
+ 	if (touch_poll_ms < 1 || touch_poll_ms > 20) {
