@@ -34,6 +34,12 @@ patch stack, not from `userspace/wifi/patches/`:
   v4: also our control packets to that server (word 1 = version 1 / instance 0?), and our servers announced twice:
   0x50-0x54 with the raw word = id, 0x58-0x5c with version 1 / instance id.
 
+- 0013 (2026-12-23): rmtfs keys its 2 MB hyp_assign buffer file (`/var/local/fw/rmtfs/.buffer`) on
+  `kern.bootsessionuuid` instead of `kern.boottime` seconds: the fake clock restarts at the same epoch every boot
+  (~35 s), so the old key matched the previous boot's record and skipped this boot's hyp_assign; the modem then died
+  `ERR-FATAL` ~50 ms after the first rmtfs read on some boots. File format is `<uuid> <pa>` now (an old-format file
+  simply forces a fresh assign).
+
 Build: workflow `sweet-wifi-0239` (`.github/workflows/wifi-0239.yml`, manual dispatch). Tested 2026-11-09: Wi-Fi
 list instant after the radio warms up, SIM works (binary sha256 5eb59683...).
 
