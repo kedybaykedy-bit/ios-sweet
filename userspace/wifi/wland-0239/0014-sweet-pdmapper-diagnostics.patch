@@ -1,0 +1,90 @@
+diff --git a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
+index 13b7e51..ffe2a0d 100644
+--- a/phone/wifi/pdmapper.c
++++ b/phone/wifi/pdmapper.c
+@@ -20,12 +20,34 @@ static const struct { const char *service, *domain; uint32_t instance; } db[] =
+ 	{ "kernel/elf_loader", "msm/modem/wlan_pd", 180 },
+ 	{ "tms/servreg", "msm/modem/wlan_pd", 180 },
+ 	{ "wlan/fw", "msm/modem/wlan_pd", 180 },
++	{ "tms/pdr_enabled", "msm/modem/root_pd", 180 },
+ };
+ 
+ /* 0011 (iOS 26 Wi-Fi): on iOS 16 (0143) the modem announced QMI service 0x47 just before asking "kernel/elf_loader" and read
+  * wlanmdsp.mbn 14 ms after our answer; on iOS 26 the question comes first, 0x47 only ~100 ms later, and wlan_pd never starts.
+  * Test: hold the elf_loader answer until 0x47 is up (or 30 s). WLAND_PDM_NOHOLD=1 answers at once, as before. */
+ static int svc47_up, held, hold_off = -1;
++/* 0014 (experiments): WLAND_PDM_PDR=1 adds modemr.jsn's tms/pdr_enabled -> root_pd answer (default as iOS 16: 0
++ * domains); WLAND_PDM_DATA="V D" sets service_data_valid (V) / service_data (D, hex) of the kernel/elf_loader entry
++ * (default 0 0 as modemuw.jsn). */
++static int pdr_on(void)
++{
++	static int v = -1;
++	if (v < 0)
++		v = getenv("WLAND_PDM_PDR") != NULL;
++	return v;
++}
++static void svc_data(uint8_t *valid, uint32_t *data)
++{
++	*valid = 0;
++	*data = 0;
++	const char *e = getenv("WLAND_PDM_DATA");
++	unsigned v = 0, d = 0;
++	if (e && sscanf(e, "%u %x", &v, &d) >= 1) {
++		*valid = (uint8_t)v;
++		*data = d;
++	}
++}
+ static struct qrtr_hdr held_hdr;
+ static uint8_t held_req[256];
+ static uint32_t held_len;
+@@ -87,8 +109,10 @@ static void answer(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ {
+ 	struct qmi_msg m;
+ 	struct qmi_buf q;
+-	if (qmi_parse(d, n, &m) || m.type != QMI_REQUEST)
++	if (qmi_parse(d, n, &m) || m.type != QMI_REQUEST) {
++		printf("pd-mapper: non-request %u bytes from %u:%x\n", n, h->src_node, h->src_port);
+ 		return;
++	}
+ 	qmi_start(&q, QMI_RESPONSE, m.txn, m.id);
+ 	if (m.id == PFR) {
+ 		/* a protection domain failed: the service name and the reason (the PD's SFR string) */
+@@ -115,25 +139,34 @@ static void answer(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ 		for (unsigned i = 0; i < sizeof(db) / sizeof(db[0]); i++) {
+ 			if (strcmp(db[i].service, name))
+ 				continue;
++			if (!strcmp(db[i].service, "tms/pdr_enabled") && !pdr_on())
++				continue;
+ 			if (total++ < offset)
+ 				continue;
++			uint8_t sv = 0;
++			uint32_t sd = 0;
++			if (!strcmp(db[i].service, "kernel/elf_loader"))
++				svc_data(&sv, &sd);
+ 			uint8_t nl = (uint8_t)strlen(db[i].domain);
+ 			list[o++] = nl;
+ 			memcpy(list + o, db[i].domain, nl);
+ 			o += nl;
+ 			memcpy(list + o, &db[i].instance, 4);
+ 			o += 4;
+-			list[o++] = 0;
+-			memset(list + o, 0, 4);
++			list[o++] = sv;
++			memcpy(list + o, &sd, 4);
+ 			o += 4;
+ 			list[0]++;
+ 		}
+-		printf("pd-mapper: \"%s\" -> %u domain(s)\n", name, total);
++		printf("pd-mapper: \"%s\" -> %u domain(s) (from %u:%x txn %u offset %u)\n", name, total, h->src_node,
++		       h->src_port, m.txn, offset);
+ 		qmi_tlv_result(&q, 0, 0);
+ 		qmi_tlv(&q, 0x10, &total, 2);
+ 		uint16_t rev = 1;
+ 		qmi_tlv(&q, 0x11, &rev, 2);
+ 		qmi_tlv(&q, 0x12, list, (uint16_t)o);
+ 	}
+-	qrtr_send(QRTR_TYPE_DATA, PDMAPPER_PORT, h->src_node, h->src_port, q.b, (uint32_t)qmi_finish(&q));
++	int sr = qrtr_send(QRTR_TYPE_DATA, PDMAPPER_PORT, h->src_node, h->src_port, q.b, (uint32_t)qmi_finish(&q));
++	if (sr)
++		printf("pd-mapper: send to %u:%x failed -> %d\n", h->src_node, h->src_port, sr);
+ }

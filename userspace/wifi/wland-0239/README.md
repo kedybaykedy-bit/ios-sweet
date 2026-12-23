@@ -40,6 +40,11 @@ patch stack, not from `userspace/wifi/patches/`:
   `ERR-FATAL` ~50 ms after the first rmtfs read on some boots. File format is `<uuid> <pa>` now (an old-format file
   simply forces a fresh assign).
 
+- 0014 (2026-12-23, diagnostics/experiments, defaults unchanged): pd-mapper logs who asked, txn/offset, the
+  kernel/elf_loader client port and a failed qrtr_send; `WLAND_PDM_PDR=1` also answers modemr.jsn's
+  `tms/pdr_enabled` -> `msm/modem/root_pd` (180) (default: 0 domains as on iOS 16); `WLAND_PDM_DATA="V D"` sets
+  service_data_valid (V) and service_data (D, hex) of the kernel/elf_loader entry (default 0 0 as modemuw.jsn).
+
 Build: workflow `sweet-wifi-0239` (`.github/workflows/wifi-0239.yml`, manual dispatch). Tested 2026-11-09: Wi-Fi
 list instant after the radio warms up, SIM works (binary sha256 5eb59683...).
 
