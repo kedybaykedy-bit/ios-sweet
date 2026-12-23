@@ -1,0 +1,686 @@
+diff --git a/phone/wifi/diag.c b/phone/wifi/diag.c
+index 6f1fcd4..c49eb89 100644
+--- a/phone/wifi/diag.c
++++ b/phone/wifi/diag.c
+@@ -1,12 +1,18 @@
+ /*
+- * 0012: the modem's own debug (F3) messages over DIAG (Linux drivers/char/diag: diagfwd_cntl, diag_masks).
+- * Transport: QRTR (Linux diagfwd_socket): we serve DIAG_SVC_ID 0x1001 for the modem's instances (control 0, command 1,
+- * data 4, DCI command 5, DCI 8) and the modem writes to us. (v1 opened glink DIAG/DIAG_CNTL: the modem acked but never
+- * opened its end.)
+- * Off unless /var/local/diag.on exists. Everything goes to /var/local/diag.log (on the phone only: it can hold
+- * identifiers, never copy it into a repo); lines about the PD/elf loader/WLAN are echoed to stdout (wland.log).
++ * 0015: the modem's F3 debug stream over QRTR DIAG, following Linux-msm/diag's userspace router
++ * (router/peripheral-qrtr.c, diag_cntl.c):
++ *   - DIAG is QRTR service 0x1001; the DIAG instance number is carried in the service "version" byte
++ *     (instance field 0), not in the normal instance<<8 packing.
++ *   - AP publishes its servers: CNTL = version 0, DATA = version 2, DCI_CMD = version 3.
++ *   - AP looks up the modem's CMD server: version 1.  Commands go to it over a client port, HDLC-framed
++ *     unless the modem's feature mask negotiates APPS_HDLC_ENCODE (bit 6), in which case raw.
++ *   - The modem connects as a client to AP's CNTL (raw control structs) and DATA (non-HDLC frames
++ *     7e 01 len16 payload 7e) servers.  Answers to commands come back as non-HDLC frames too.
++ *   - Control: on the modem's FEATURE_MASK we reply with our feature mask, then MSG_MASK all-enabled
++ *     (F3 mask), real-time DIAG_MODE (sleep_vote=real_time=1).
++ * Off unless /var/local/diag.on exists or WLAND_DIAG=1.  /var/local/diag.log can hold identifiers: phone only.
+  */
+-#include <ctype.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -18,38 +24,67 @@
+ #define DIAG_LOG	"/var/local/diag.log"
+ #define DIAG_CAP	(32L << 20)
+ 
+-#define CTRL_REG	1
+-#define CTRL_DIAGMODE	3
+-#define CTRL_FEATURE	8
+-#define CTRL_F3_MASK	11	/* DIAG_CTRL_MSG_F3_MASK(_V2) */
+-#define MASK_ALL_ENABLED 2
+-
+ #define DIAG_SVC	0x1001
+-static const uint32_t diag_inst[DIAG_PORTS] = { 0, 1, 4, 5, 8 };
+-static const char *const diag_inst_name[DIAG_PORTS] = { "control", "command", "data", "dci-command", "dci" };
+-static uint32_t cntl_node, cntl_port;	/* where the modem's control client talks from */
+-static int cntl_known;
+-static unsigned per_port[DIAG_PORTS];
+ 
++/* Linux-msm/diag router return of the service notification: version = DIAG instance, instance = 0 */
++enum { DIAG_INST_CNTL = 0, DIAG_INST_CMD = 1, DIAG_INST_DATA = 2, DIAG_INST_DCI_CMD = 3, DIAG_INST_DCI = 4 };
++#define DIAG_CNTL_PORT		(DIAG_PORT0 + 0)
++#define DIAG_DATA_PORT		(DIAG_PORT0 + 1)
++#define DIAG_DCI_PORT		(DIAG_PORT0 + 2)
++#define DIAG_CMD_PORT		(DIAG_PORT0 + 3)
++
++/* diag_cntl.c message ids */
++#define CNTL_REGISTER		1
++#define CNTL_DIAG_MODE		3
++#define CNTL_FEATURE		8
++#define CNTL_LOG_MASK		9
++#define CNTL_EVENT_MASK		10
++#define CNTL_MSG_MASK		11
++#define CNTL_DIAG_ID		33
++
++/* struct diag_cntl_cmd_feature / diag.h features */
++#define F_FEATURE_MASK_SUPPORT		(1u << 0)
++#define F_DIAG_MASTER_SETS_COMMON_MASK	(1u << 1)
++#define F_REQ_RSP_SUPPORT		(1u << 4)
++#define F_APPS_HDLC_ENCODE		(1u << 6)
++#define F_SOCKETS_ENABLED		(1u << 13)
++#define F_DIAG_ID			(1u << 15)
++#define F_DIAG_ID_FEATURE_MASK		(1u << 19)
++#define LOCAL_FEATURES (F_FEATURE_MASK_SUPPORT | F_DIAG_MASTER_SETS_COMMON_MASK | F_REQ_RSP_SUPPORT | \
++			F_APPS_HDLC_ENCODE | F_SOCKETS_ENABLED | F_DIAG_ID | F_DIAG_ID_FEATURE_MASK)
++#define MASK_ALL_ENABLED	2
++
++static int started, busy;
+ static FILE *out;
+ static long out_bytes;
+-static int want_masks;
+-static unsigned n_msg, n_qsr, n_log, n_event, n_other, n_cntl, n_frames, n_dropped, masks_sent;
+-static uint8_t frame[16384];
++static unsigned n_frames, n_msg, n_qsr, n_log, n_event, n_other, n_cntl, n_dropped;
++static uint8_t frame[65536];
+ static uint32_t flen;
+ static int esc;
+ 
++static int have_features, cmd_known, cmd_sent;
++static uint32_t modem_mask, features;
++static uint32_t cntl_node, cntl_port;
++static uint32_t cmd_node, cmd_port;
++static uint64_t next_lookup, last_stats;
++
++static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
++static void wr32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
++static void wr16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
++
+ static int interesting(const char *s)
+ {
+ 	static const char *const k[] = { "loader", "Loader", "LOADER", "SPWAN", "spawn", "Spawn", "User PD", "user PD", "wlan", "WLAN",
+-					 "RFS", "Respawn", "PD:", "pd_", "servreg", "SERVREG", NULL };
++					 "RFS", "Respawn", "PD:", "pd_", "servreg", "SERVREG", "malloc", "Malloc", "memory", "Memory",
++					 "eloader", "eloader_init", "tms", "TMS", NULL };
+ 	for (int i = 0; k[i]; i++)
+ 		if (strstr(s, k[i]))
+ 			return 1;
+ 	return 0;
+ }
+ 
+-static void emit(const char *line)
++static void logline(const char *line)
+ {
+ 	if (out && out_bytes < DIAG_CAP) {
+ 		out_bytes += fprintf(out, "[%6llu] %s\n", (unsigned long long)link_ms(), line);
+@@ -60,39 +95,28 @@ static void emit(const char *line)
+ 		printf("[%6llu] diag: %s\n", (unsigned long long)link_ms(), line);
+ }
+ 
+-static void send_masks(void)
++static void hexline(const char *what, const uint8_t *p, uint32_t n)
+ {
+-	/* our features: only "feature mask supported" -> the modem HDLC-encodes its data as Linux expects by default */
+-	struct __attribute__((packed)) { uint32_t id, len, mlen; uint8_t mask[4]; } fm = { CTRL_FEATURE, 8, 4, { 1, 0, 0, 0 } };
+-	struct __attribute__((packed)) {
+-		uint32_t id, len, version, sleep_vote, real_time, use_nrt, commit_thr, sleep_thr, sleep_time, drain, stale;
+-	} dm = { CTRL_DIAGMODE, 36, 1, 0, 1, 0, 0, 0, 0, 0, 0 };
+-	struct __attribute__((packed)) {
+-		uint32_t id, len;
+-		uint8_t stream, status, mode;
+-		uint16_t first, last;
+-		uint32_t size;
+-	} mm = { CTRL_F3_MASK, 11, 1, MASK_ALL_ENABLED, 0, 0, 0, 0 };
+-	if (!cntl_known)
+-		return;
+-	int a = qrtr_send(QRTR_TYPE_DATA, DIAG_PORT0, cntl_node, cntl_port, &fm, sizeof(fm));
+-	int b = qrtr_send(QRTR_TYPE_DATA, DIAG_PORT0, cntl_node, cntl_port, &dm, sizeof(dm));
+-	int c = qrtr_send(QRTR_TYPE_DATA, DIAG_PORT0, cntl_node, cntl_port, &mm, sizeof(mm));
+-	masks_sent++;
+-	printf("[%6llu] diag: feature mask %d, real-time mode %d, all F3 messages on %d\n", (unsigned long long)link_ms(), a, b, c);
++	char b[512];
++	int w = snprintf(b, sizeof(b), "%s (%u):", what, n);
++	for (uint32_t i = 0; i < n && i < 64 && w < (int)sizeof(b) - 4; i++)
++		w += snprintf(b + w, sizeof(b) - (size_t)w, " %02x", p[i]);
++	if (w < (int)sizeof(b) - 1) b[w] = 0;
++	logline(b);
+ }
+ 
+-static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+-
+-/* one DIAG packet (HDLC removed, CRC stripped) */
++/* one DIAG packet (already de-HDLC'd or payload of a non-HDLC frame) */
+ static void packet(const uint8_t *p, uint32_t n)
+ {
+ 	char line[1024];
+ 	n_frames++;
+ 	if (!n)
+ 		return;
+-	if (p[0] == 0x79 && n >= 20) {		/* DIAG_EXT_MSG_F: fmt + file follow the args */
++	if (p[0] == 0x98 && n >= 9) {	/* multi-radio wrapper: 0x98 radio 2 pad u32 mask, then inner frame */
++		packet(p + 8, n - 8);
++		return;
++	}
++	if (p[0] == 0x79 && n >= 20) {	/* DIAG_EXT_MSG_F: plain-text F3 */
+ 		uint32_t na = p[2], o = 20 + 4 * na;
+ 		if (o >= n)
+ 			return;
+@@ -100,7 +124,7 @@ static void packet(const uint8_t *p, uint32_t n)
+ 		size_t fl = strnlen(fmt, n - o);
+ 		const char *file = o + fl + 1 < n ? fmt + fl + 1 : "";
+ 		size_t filel = o + fl + 1 < n ? strnlen(file, n - o - fl - 1) : 0;
+-		int w = snprintf(line, sizeof(line), "ssid %u %.*s:%u: %.*s |", rd16(p + 14), (int)filel, file, rd16(p + 12),
++		int w = snprintf(line, sizeof(line), "F3 ssid %u %.*s:%u: %.*s |", rd16(p + 14), (int)filel, file, rd16(p + 12),
+ 				 (int)(fl < 600 ? fl : 600), fmt);
+ 		for (uint32_t i = 0; i < na && w > 0 && w < (int)sizeof(line) - 12; i++)
+ 			w += snprintf(line + w, sizeof(line) - (size_t)w, " %#x", rd32(p + 20 + 4 * i));
+@@ -108,84 +132,219 @@ static void packet(const uint8_t *p, uint32_t n)
+ 			if (*c == '\n' || *c == '\r')
+ 				*c = ' ';
+ 		n_msg++;
+-		emit(line);
+-	} else if ((p[0] == 0x92 || p[0] == 0x99 || p[0] == 0x9c) && n >= 24) {	/* QShrink: a hash for qdsp6m.qdb */
+-		uint32_t na = p[2];
+-		int w = snprintf(line, sizeof(line), "qsr %#x ssid %u line %u hash %#x |", p[0], rd16(p + 14), rd16(p + 12), rd32(p + 20));
++		logline(line);
++	} else if (p[0] == 0x99 && n >= 18) {	/* QShrink4 terse: nibble count/width, u32 token at 12, args at 18 */
++		uint8_t count = p[2] & 0xf, width = p[2] >> 4;
++		uint32_t tok = rd32(p + 12);
++		int w = snprintf(line, sizeof(line), "QSR4 count %u width %u token %#x |", count, width, tok);
++		for (uint32_t i = 0; i < count && w < (int)sizeof(line) - 12; i++) {
++			uint32_t v = 0;
++			uint32_t o = 18 + i * (width ? width : 1);
++			if (o + 1 <= n)
++				v = width == 1 ? p[o] : width == 2 ? rd16(p + o) : o + 4 <= n ? rd32(p + o) : 0;
++			w += snprintf(line + w, sizeof(line) - (size_t)w, " %#x", v);
++		}
++		n_qsr++;
++		logline(line);
++	} else if (p[0] == 0x92 && n >= 24) {	/* legacy QShrink terse: num_args at 2, line 12, ssid 14, hash 20, args 24 */
++		uint32_t na = rd16(p + 2);
++		int w = snprintf(line, sizeof(line), "QSR ssid %u line %u hash %#x |", rd16(p + 14), rd16(p + 12), rd32(p + 20));
+ 		for (uint32_t i = 0; i < na && 24 + 4 * i + 4 <= n && w < (int)sizeof(line) - 12; i++)
+ 			w += snprintf(line + w, sizeof(line) - (size_t)w, " %#x", rd32(p + 24 + 4 * i));
+ 		n_qsr++;
+-		if (out && out_bytes < DIAG_CAP)
+-			out_bytes += fprintf(out, "[%6llu] %s\n", (unsigned long long)link_ms(), line);
++		logline(line);
+ 	} else if (p[0] == 0x10)
+ 		n_log++;
+ 	else if (p[0] == 0x60)
+ 		n_event++;
+-	else {
+-		if (n_other++ < 40) {
+-			int w = snprintf(line, sizeof(line), "packet cmd %#x len %u:", p[0], n);
+-			for (uint32_t i = 0; i < n && i < 24; i++)
+-				w += snprintf(line + w, sizeof(line) - (size_t)w, " %02x", p[i]);
+-			emit(line);
+-		}
+-	}
++	else if (n_other++ < 40)
++		hexline("pkt", p, n < 40 ? n : 40);
+ }
+ 
++/* non-HDLC frames: 7e 01 <u16 len> <payload> 7e (one or more per packet); HDLC fallback */
+ static void data_rx(const uint8_t *d, uint32_t n)
+ {
+-	/* non-HDLC framing: 0x7e, version 1, u16 length, payload, 0x7e */
+-	if (n >= 5 && d[0] == 0x7e && d[1] == 1 && !flen) {
+-		for (uint32_t o = 0; o + 4 <= n && d[o] == 0x7e && d[o + 1] == 1;) {
+-			uint32_t l = rd16(d + o + 2);
+-			if (o + 4 + l + 1 > n)
+-				break;
+-			packet(d + o + 4, l);
+-			o += 4 + l + 1;
++	uint32_t o = 0;
++	while (o + 4 <= n && d[o] == 0x7e && d[o + 1] == 1) {
++		uint32_t l = rd16(d + o + 2);
++		if (o + 4 + l + 1 > n) {
++			hexline("non-hdlc truncated", d + o, n - o < 32 ? n - o : 32);
++			return;
+ 		}
+-		return;
+-	}
+-	for (uint32_t i = 0; i < n; i++) {
+-		uint8_t b = d[i];
+-		if (b == 0x7e) {
+-			if (flen >= 3)
+-				packet(frame, flen - 2);
+-			flen = 0;
+-			esc = 0;
+-		} else if (b == 0x7d)
+-			esc = 1;
+-		else if (flen < sizeof(frame)) {
+-			frame[flen++] = esc ? b ^ 0x20 : b;
+-			esc = 0;
++		if (d[o + 4 + l] != 0x7e) {
++			hexline("non-hdlc bad tail", d + o, n - o < 32 ? n - o : 32);
++			return;
+ 		}
++		packet(d + o + 4, l);
++		o += 4 + l + 1;
+ 	}
++	if (o == n)
++		return;
++	if (n >= 2 && d[0] == 0x7e) {
++		for (uint32_t i = 0; i < n; i++) {
++			uint8_t b = d[i];
++			if (b == 0x7e) {
++				if (flen >= 2)
++					packet(frame, flen - 2);
++				flen = 0;
++				esc = 0;
++			} else if (b == 0x7d)
++				esc = 1;
++			else if (flen < sizeof(frame)) {
++				frame[flen++] = esc ? b ^ 0x20 : b;
++				esc = 0;
++			}
++		}
++	} else
++		packet(d, n);
+ }
+ 
+-static void rx(int ch, const uint8_t *d, uint32_t n)
++/* ---- control channel (AP's CNTL server, version 0) ---- */
++static void cntl_send(const void *p, size_t n)
+ {
+-	if (ch == 1) {
+-		data_rx(d, n);
++	if (!cntl_port) {
++		printf("diag: cntl reply dropped (no modem control client yet)\n");
+ 		return;
+ 	}
+-	for (uint32_t o = 0; o + 8 <= n;) {	/* control packets: u32 id, u32 len, data */
+-		uint32_t id = rd32(d + o), l = rd32(d + o + 4);
+-		n_cntl++;
+-		if (n_cntl <= 40) {
+-			char line[160];
+-			snprintf(line, sizeof(line), "control packet %u, %u bytes", id, l);
+-			emit(line);
+-		}
+-		if (id == CTRL_FEATURE && masks_sent < 2)
+-			want_masks = 1;	/* again after the modem's feature mask (the first goes out when the channel opens) */
+-		if (o + 8 + l > n)
+-			break;
+-		o += 8 + l;
++	int r = qrtr_send(QRTR_TYPE_DATA, DIAG_CNTL_PORT, cntl_node, cntl_port, p, (uint32_t)n);
++	if (r)
++		printf("diag: cntl send %zu -> %d\n", n, r);
++}
++
++static void reply_features(void)
++{
++	uint8_t b[16];
++	wr32(b, CNTL_FEATURE);
++	wr32(b + 4, 8);		/* hdr.len */
++	wr32(b + 8, 4);		/* mask_len */
++	wr32(b + 12, features);
++	printf("[%6llu] diag: < modem feature mask %#x -> ours %#x (%s CMD)\n", (unsigned long long)link_ms(), modem_mask,
++	       features, (features & F_APPS_HDLC_ENCODE) ? "raw" : "HDLC");
++	cntl_send(b, sizeof(b));
++}
++
++/* masks.h ssid_first_arr / ssid_last_arr of Linux-msm/diag (25 F3 message ranges) */
++static const uint16_t ssid_first_arr[25] = { 0, 500, 1000, 2000, 3000, 4000, 4500, 4600, 5000, 5500, 6000, 6500, 7000,
++	7100, 7200, 8000, 8500, 9000, 9500, 10200, 10251, 10300, 10350, 10400, 0xc000 };
++static const uint16_t ssid_last_arr[25] = { 120, 506, 1007, 2008, 3014, 4010, 4573, 4615, 5033, 5516, 6081, 6521, 7003,
++	7111, 7201, 8000, 8529, 9008, 9510, 10210, 10255, 10300, 10377, 10416, 0xc063 };
++
++static void send_f3_mask(void)
++{
++	/* struct diag_cntl_cmd_msg_mask per range, status ALL_ENABLED: hdr, stream_id=1, status=2, msg_mode=0,
++	 * range{first,last} (the 25 masks.h ranges), msg_mask_len=1, mask[1]=0xffffffff */
++	for (unsigned i = 0; i < 25; i++) {
++		uint8_t b[8 + 3 + 4 + 4 + 4];
++		wr32(b, CNTL_MSG_MASK);
++		wr32(b + 4, sizeof(b) - 8);
++		b[8] = 1;		/* stream_id */
++		b[9] = MASK_ALL_ENABLED;
++		b[10] = 0;		/* msg_mode */
++		wr16(b + 11, ssid_first_arr[i]);
++		wr16(b + 13, ssid_last_arr[i]);
++		wr32(b + 15, 1);	/* msg_mask_len (num_items) */
++		wr32(b + 19, 0xffffffffu);
++		cntl_send(b, sizeof(b));
+ 	}
++	printf("[%6llu] diag: > 25 MSG_MASK ranges, ALL_ENABLED\n", (unsigned long long)link_ms());
++}
++
++static void send_diag_mode(void)
++{
++	/* struct diag_cntl_cmd_diag_mode: hdr, version=1, sleep_vote=1, real_time=1, rest 0 */
++	uint8_t b[44];
++	memset(b, 0, sizeof(b));
++	wr32(b, CNTL_DIAG_MODE);
++	wr32(b + 4, 36);
++	wr32(b + 8, 1);		/* version */
++	wr32(b + 12, 1);	/* sleep_vote */
++	wr32(b + 16, 1);	/* real_time */
++	cntl_send(b, sizeof(b));
++}
++
++static void send_buffering_mode(void)
++{
++	/* struct diag_cntl_cmd_buffering_tx_mode v1: hdr, version=1, stream_id=0, tx_mode=0 (streaming) */
++	uint8_t b[14];
++	wr32(b, 17);		/* DIAG_CNTL_CMD_BUFFERING_TX_MODE */
++	wr32(b + 4, 6);
++	wr32(b + 8, 1);
++	b[12] = 0;
++	b[13] = 0;
++	cntl_send(b, sizeof(b));
+ }
+ 
+-static int started;
++static void reply_diag_id(const uint8_t *d, uint32_t len)
++{
++	/* d = struct diag_cntl_cmd_diag_id { hdr cmd/len; u32 version; u32 diag_id; char name[] }, len = hdr.len
++	 * (payload bytes after the 8-byte header: 8 + name bytes). Linux replies version=1 with its assigned
++	 * diag id (apps=1, first modem process=2) and the same process name. */
++	if (len < 9)
++		return;
++	uint32_t ver = rd32(d + 8);
++	const char *name = (const char *)d + 16;
++	size_t nl = strnlen(name, len - 8);
++	if (nl > 64)
++		nl = 64;
++	uint8_t b[8 + 8 + 65];
++	wr32(b, CNTL_DIAG_ID);
++	wr32(b + 4, 8 + (uint32_t)nl + 1);
++	wr32(b + 8, 1);		/* response version 1 (Linux DIAG_ID_VERSION_1) */
++	wr32(b + 12, 2);	/* diag_id assigned to the first modem process (apps = 1) */
++	memcpy(b + 16, name, nl);
++	b[16 + nl] = 0;
++	printf("[%6llu] diag: > DIAG_ID reply id 2 for \"%.*s\" (request version %u)\n", (unsigned long long)link_ms(),
++	       (int)nl, name, ver);
++	cntl_send(b, 16 + nl + 1);
++}
+ 
+-/* v3: the modem SERVES 0x1001 (26bRf: instance word 1 at 0:1c) and never wrote to our servers -> be its client: send
+- * HDLC-framed diag commands from DIAG_PORT0 + 1; answers and F3 messages come back there. */
++static void send_cmd_verno(void);
++
++static void cntl_rx(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
++{
++	cntl_node = h->src_node;
++	cntl_port = h->src_port;
++	uint32_t o = 0;
++	while (o + 8 <= n) {
++		uint32_t cmd = rd32(d + o), len = rd32(d + o + 4);
++		if (o + 8 + len > n) {
++			printf("diag: cntl truncated cmd %u len %u (n %u)\n", cmd, len, n);
++			break;
++		}
++		printf("[%6llu] diag: < cntl cmd %u len %u from %u:%x\n", (unsigned long long)link_ms(), cmd, len, h->src_node,
++		       h->src_port);
++		n_cntl++;
++		if (cmd == CNTL_FEATURE && len >= 4) {
++			/* modem sends mask_len=3 + a 3-byte mask (len=7); Linux reads a u32 (zero pad) */
++			uint32_t mlen = rd32(d + o + 8);
++			modem_mask = 0;
++			for (uint32_t k = 0; k < mlen && k < 4 && 4 + k < len; k++)
++				modem_mask |= (uint32_t)d[o + 12 + k] << (8 * k);
++			features = modem_mask & LOCAL_FEATURES;
++			have_features = 1;
++			printf("[%6llu] diag: modem mask_len %u mask %#x\n", (unsigned long long)link_ms(), mlen, modem_mask);
++			reply_features();
++			send_f3_mask();
++			send_diag_mode();
++			send_buffering_mode();
++			if (cmd_known && !cmd_sent)
++				send_cmd_verno();
++		} else if (cmd == CNTL_REGISTER) {
++			/* log the (subsys, cmd, ranges) table: the modem's registered diag commands */
++			for (uint32_t i = 8; i + 12 <= len + 8 && i < 8 + 40; i += 12)
++				printf("diag: register %04x\n", rd32(d + o + i));
++			hexline("cntl reg", d + o, len + 8 < 80 ? len + 8 : 80);
++		} else if (cmd == CNTL_DIAG_ID) {
++			reply_diag_id(d + o, len);
++		} else if (cmd == CNTL_DIAG_MODE || cmd == CNTL_LOG_MASK || cmd == CNTL_MSG_MASK || cmd == CNTL_EVENT_MASK) {
++			hexline("cntl known", d + o, len + 8 < 64 ? len + 8 : 64);
++		} else
++			hexline("cntl", d + o, len + 8 < 64 ? len + 8 : 64);
++		o += 8 + len;
++	}
++}
++
++/* ---- command channel (modem's CMD server, version 1; client port DIAG_CMD_PORT) ---- */
+ static uint16_t crc16(const uint8_t *p, uint32_t n)
+ {
+ 	uint16_t c = 0xffff;
+@@ -197,131 +356,98 @@ static uint16_t crc16(const uint8_t *p, uint32_t n)
+ 	return (uint16_t)~c;
+ }
+ 
+-static int send_cmd(uint32_t node, uint32_t port, const uint8_t *cmd, uint32_t n)
++static void send_cmd_verno(void)
+ {
+-	uint8_t raw[300], enc[620];
+-	uint32_t m = 0;
+-	if (n + 2 > sizeof(raw))
+-		return -1;
+-	memcpy(raw, cmd, n);
+-	uint16_t c = crc16(cmd, n);
+-	raw[n] = (uint8_t)c;
+-	raw[n + 1] = (uint8_t)(c >> 8);
+-	for (uint32_t i = 0; i < n + 2; i++) {
+-		if (raw[i] == 0x7e || raw[i] == 0x7d) {
+-			enc[m++] = 0x7d;
+-			enc[m++] = raw[i] ^ 0x20;
+-		} else
+-			enc[m++] = raw[i];
++	static const uint8_t verno[1] = { 0x00 };	/* DIAG_VERNO_F */
++	cmd_sent = 1;
++	int r;
++	if (features & F_APPS_HDLC_ENCODE) {
++		r = qrtr_send(QRTR_TYPE_DATA, DIAG_CMD_PORT, cmd_node, cmd_port, verno, sizeof(verno));
++		printf("[%6llu] diag: > raw VERNO to %u:%x -> %d\n", (unsigned long long)link_ms(), cmd_node, cmd_port, r);
++	} else {
++		uint8_t b[5];
++		uint16_t c = crc16(verno, sizeof(verno));
++		b[0] = 0x7e; b[1] = verno[0]; b[2] = c & 0xff; b[3] = c >> 8; b[4] = 0x7e;
++		r = qrtr_send(QRTR_TYPE_DATA, DIAG_CMD_PORT, cmd_node, cmd_port, b, sizeof(b));
++		printf("[%6llu] diag: > HDLC VERNO to %u:%x -> %d\n", (unsigned long long)link_ms(), cmd_node, cmd_port, r);
+ 	}
+-	enc[m++] = 0x7e;
+-	return qrtr_send(QRTR_TYPE_DATA, DIAG_PORT0 + 1, node, port, enc, m);
+ }
+ 
+-static uint32_t srv_node, srv_port;
+-static int srv_known, want_cmds;
+-
+-void diag_new_server(uint32_t service, uint32_t inst, uint32_t node, uint32_t port)
++/* ---- other QRTR packets to our DIAG ports ---- */
++void diag_qrtr(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ {
+-	if (!started || service != DIAG_SVC)
++	if (!started)
+ 		return;
+-	printf("[%6llu] diag: the modem serves %#x instance word %#x at %u:%x\n", (unsigned long long)link_ms(), service, inst, node, port);
+-	if (!srv_known) {
+-		srv_known = 1;
+-		srv_node = node;
+-		srv_port = port;
+-		want_cmds = 1;
+-	}
++	if (h->dst_port == DIAG_CNTL_PORT)
++		cntl_rx(h, d, n);
++	else if (h->dst_port == DIAG_DATA_PORT)
++		data_rx(d, n);
++	else if (h->dst_port == DIAG_CMD_PORT)
++		data_rx(d, n);
++	else
++		hexline("dci", d, n < 64 ? n : 64);
+ }
+ 
+-static void send_cmds(void)
++void diag_new_server(uint32_t service, uint32_t inst, uint32_t node, uint32_t port)
+ {
+-	/* DIAG_EXT_MSG_CONFIG_F (0x7d) subcommand 5 SET_ALL_RT_MASKS: reserved u16, mask u32 = everything */
+-	static const uint8_t all_rt[] = { 0x7d, 0x05, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
+-	/* DIAG_VERBNO_F (0x00): a harmless first command to see that answers come back */
+-	static const uint8_t verno[] = { 0x00 };
+-	/* v4: if word 1 means version 1 / instance 0, that server is the control channel: our control packets, from 1:50 */
+-	if (!cntl_known) {
+-		cntl_node = srv_node;
+-		cntl_port = srv_port;
+-		cntl_known = 1;
+-		send_masks();
++	if (!started || service != DIAG_SVC)
++		return;
++	uint32_t ver = inst & 0xff, instance = inst >> 8;
++	printf("[%6llu] diag: < NEW_SERVER 0x1001 version %u instance %u at %u:%x\n", (unsigned long long)link_ms(), ver,
++	       instance, node, port);
++	if (ver == DIAG_INST_CMD && instance == 0) {
++		cmd_node = node;
++		cmd_port = port;
++		cmd_known = 1;
++		if (have_features && !cmd_sent)
++			send_cmd_verno();
+ 	}
+-	int a = send_cmd(srv_node, srv_port, verno, sizeof(verno));
+-	int b = send_cmd(srv_node, srv_port, all_rt, sizeof(all_rt));
+-	printf("[%6llu] diag: version request %d, all real-time F3 masks %d (to %u:%x from 1:%x)\n", (unsigned long long)link_ms(),
+-	       a, b, srv_node, srv_port, DIAG_PORT0 + 1);
+ }
+ 
+-/* a QRTR packet to one of our DIAG ports */
+-void diag_qrtr(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
++static void send_lookup(void)
+ {
+-	unsigned i = h->dst_port - DIAG_PORT0;
+-	if (i >= 8)
+-		i -= 8;	/* v4: the version-1 announcement ports */
+-	if (i >= DIAG_PORTS)
+-		return;
+-	if (!per_port[i]++)
+-		printf("[%6llu] diag: first packet on %s (instance %u) from %u:%x, %u bytes\n", (unsigned long long)link_ms(),
+-		       diag_inst_name[i], diag_inst[i], h->src_node, h->src_port, n);
+-	if (i == 0) {
+-		if (!cntl_known || cntl_port != h->src_port) {
+-			cntl_node = h->src_node;
+-			cntl_port = h->src_port;
+-			cntl_known = 1;
+-			if (!masks_sent)
+-				want_masks = 1;
+-		}
+-		rx(0, d, n);
+-	} else if (i == 1 || i == 2 || i == 4)
+-		rx(1, d, n);	/* v3: the command port is our client port: answers + messages, HDLC */
+-	else if (per_port[i] <= 5) {
+-		char line[96];
+-		snprintf(line, sizeof(line), "%s packet, %u bytes", diag_inst_name[i], n);
+-		emit(line);
+-	}
++	/* libqrtr qrtr_new_lookup: ctrl NEW_LOOKUP {cmd, service, instance<<8|version, node, port} */
++	uint32_t pkt[5] = { QRTR_TYPE_NEW_LOOKUP, DIAG_SVC, DIAG_INST_CMD, 0, 0 };
++	int r = qrtr_send(QRTR_TYPE_NEW_LOOKUP, QRTR_PORT_CTRL, QRTR_NODE_MODEM, QRTR_PORT_CTRL, pkt, sizeof(pkt));
++	if (r)
++		printf("diag: lookup -> %d\n", r);
+ }
+ 
+ void diag_start(void)
+ {
+-	if (access(DIAG_ON, F_OK))
++	if (access(DIAG_ON, F_OK) && !getenv("WLAND_DIAG"))
+ 		return;
++	started = 1;
+ 	rename(DIAG_LOG, DIAG_LOG ".prev");
+ 	out = fopen(DIAG_LOG, "w");
+-	started = 1;
+-	for (unsigned i = 0; i < DIAG_PORTS; i++) {
+-		/* the raw QRTR instance word is the diag instance id (Linux diagfwd_socket): version byte = id, instance 0 */
+-		int r = qrtr_new_server(DIAG_SVC, diag_inst[i] & 0xff, diag_inst[i] >> 8, DIAG_PORT0 + i);
+-		int r2 = qrtr_new_server(DIAG_SVC, 1, diag_inst[i], DIAG_PORT0 + 8 + i);
+-		printf("[%6llu] diag: serving %#x instance %u (%s) at 1:%x (word %#x) -> %d and 1:%x (word %#x) -> %d\n",
+-		       (unsigned long long)link_ms(), DIAG_SVC, diag_inst[i], diag_inst_name[i], DIAG_PORT0 + i, diag_inst[i], r,
+-		       DIAG_PORT0 + 8 + i, 1 | diag_inst[i] << 8, r2);
+-	}
++	setvbuf(out, NULL, _IOLBF, 0);
++	printf("[%6llu] diag: start: publish CNTL v%u at 1:%x, DATA v%u at 1:%x, DCI_CMD v%u at 1:%x; lookup CMD v%u, cmd client 1:%x\n",
++	       (unsigned long long)link_ms(), DIAG_INST_CNTL, DIAG_CNTL_PORT, DIAG_INST_DATA, DIAG_DATA_PORT, DIAG_INST_DCI_CMD,
++	       DIAG_DCI_PORT, DIAG_INST_CMD, DIAG_CMD_PORT);
++	int r0 = qrtr_new_server(DIAG_SVC, DIAG_INST_CNTL, 0, DIAG_CNTL_PORT);
++	int r2 = qrtr_new_server(DIAG_SVC, DIAG_INST_DATA, 0, DIAG_DATA_PORT);
++	int r3 = qrtr_new_server(DIAG_SVC, DIAG_INST_DCI_CMD, 0, DIAG_DCI_PORT);
++	printf("[%6llu] diag: publish results %d %d %d\n", (unsigned long long)link_ms(), r0, r2, r3);
++	send_lookup();
++	next_lookup = link_ms() + 1000;
++	last_stats = link_ms() + 30000;
+ }
+ 
+ void diag_poll(void)
+ {
+-	static uint64_t last;
+-	static int busy;
+ 	if (!started || busy)
+ 		return;
+-	if (want_cmds) {
+-		want_cmds = 0;
+-		busy = 1;
+-		send_cmds();
+-		busy = 0;
++	busy = 1;
++	uint64_t now = link_ms();
++	if (!cmd_known && now >= next_lookup) {
++		send_lookup();
++		next_lookup = now + 1000;
+ 	}
+-	if (want_masks) {
+-		want_masks = 0;
+-		busy = 1;	/* qrtr_send may poll the link, which calls us again */
+-		send_masks();
+-		busy = 0;
++	if (now >= last_stats) {
++		last_stats = now + 30000;
++		printf("[%6llu] diag: %u frames: %u F3, %u QSR, %u log, %u event, %u other; %u cntl; %u dropped; modem_mask %#x features %#x cmd %s\n",
++		       (unsigned long long)now, n_frames, n_msg, n_qsr, n_log, n_event, n_other, n_cntl, n_dropped, modem_mask,
++		       features, cmd_known ? (cmd_sent ? "sent" : "known") : "waiting");
+ 	}
+-	uint64_t now = link_ms();
+-	if (now - last < 30000)
+-		return;
+-	last = now;
+-	printf("[%6llu] diag: %u frames: %u messages, %u QShrink, %u log, %u event, %u other, %u control; %u lines over the cap;"
+-	       " packets per port %u/%u/%u/%u/%u\n", (unsigned long long)now, n_frames, n_msg, n_qsr, n_log, n_event, n_other,
+-	       n_cntl, n_dropped, per_port[0], per_port[1], per_port[2], per_port[3], per_port[4]);
++	busy = 0;
+ }
+diff --git a/phone/wifi/diag.h b/phone/wifi/diag.h
+index ea43c88..ffa5789 100644
+--- a/phone/wifi/diag.h
++++ b/phone/wifi/diag.h
+@@ -1,13 +1,12 @@
+ #ifndef DIAG_H
+ #define DIAG_H
+-/* 0012: modem DIAG F3 messages (/var/local/diag.on) */
+-void diag_start(void);	/* after the glink link is up */
+-void diag_poll(void);	/* every main-loop round */
++/* 0015: modem DIAG/F3 over QRTR, Linux-msm/diag router protocol (protocol corrected) */
+ #include "link.h"
+-#define DIAG_PORT0	0x50	/* our DIAG servers: 0x50 control .. 0x54 dci */
++#define DIAG_PORT0	0x50	/* 0x50 CNTL (v0) server, 0x51 DATA (v2) server, 0x52 DCI_CMD (v3) server, 0x53 CMD client */
+ #define DIAG_PORTS	5
+-/* v4: 0x50-0x54 announced with the raw instance word = id, 0x58-0x5c with version 1 | id << 8 */
+-static inline int diag_port(uint32_t p) { return (p >= DIAG_PORT0 && p < DIAG_PORT0 + DIAG_PORTS) || (p >= DIAG_PORT0 + 8 && p < DIAG_PORT0 + 8 + DIAG_PORTS); }
++static inline int diag_port(uint32_t p) { return p >= DIAG_PORT0 && p < DIAG_PORT0 + DIAG_PORTS; }
++void diag_start(void);	/* after the glink link is up; needs /var/local/diag.on or WLAND_DIAG=1 */
++void diag_poll(void);	/* every main-loop round */
+ void diag_qrtr(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
+-void diag_new_server(uint32_t service, uint32_t inst, uint32_t node, uint32_t port);	/* v3: the modem's DIAG server */
++void diag_new_server(uint32_t service, uint32_t inst, uint32_t node, uint32_t port);
+ #endif
+diff --git a/phone/wifi/wlfw.c b/phone/wifi/wlfw.c
+index a220f85..ce6041b 100644
+--- a/phone/wifi/wlfw.c
++++ b/phone/wifi/wlfw.c
+@@ -319,6 +319,8 @@ int wlfw_start(void)
+ 			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan.%03x", wlfw.board_id & 0xfff);
+ 		const struct { const char *path; int file_id, type; unsigned seg; } v[] = {
+ 			{ bdf_path, 0, -1, 6144 },
++			/* 0015: sweet ships bdwlan.bin + .bXX variants but no .b00; board 0 picks .b00 -> fall back to bdwlan.bin */
++			{ BDF_DIR "bdwlan.bin", 0, -1, 6144 },
+ 		};
+ 		int ok = 0;
+ 		for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]) && !ok; i++) {

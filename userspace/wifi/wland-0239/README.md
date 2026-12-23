@@ -45,6 +45,17 @@ patch stack, not from `userspace/wifi/patches/`:
   `tms/pdr_enabled` -> `msm/modem/root_pd` (180) (default: 0 domains as on iOS 16); `WLAND_PDM_DATA="V D"` sets
   service_data_valid (V) and service_data (D, hex) of the kernel/elf_loader entry (default 0 0 as modemuw.jsn).
 
+- 0015 (2026-12-23): DIAG over QRTR rewritten to the Linux-msm/diag router protocol, and this is what makes the
+  modem spawn `wlan_pd` on iOS 26: publish DIAG (0x1001) CNTL version 0 at 0x50, DATA version 2 at 0x51, DCI_CMD
+  version 3 at 0x52 (version = DIAG instance, instance 0); NEW_LOOKUP for the modem's CMD server (version 1) and
+  send raw VERNO to it once the feature mask bit 6 (APPS_HDLC_ENCODE) is negotiated; answer the modem's raw
+  FEATURE_MASK (3-byte mask in a 7-byte payload) with our features, then 25 MSG_MASK ranges ALL_ENABLED,
+  DIAG_MODE v1 (sleep_vote=real_time=1), BUFFERING_TX_MODE, and DIAG_ID (cmd 33; process `msm/modem/root_pd`,
+  diag id 2); receive modem logs as non-HDLC frames (`7e 01 len payload 7e`) on the DATA port and decode F3
+  0x79 / QShrink4 0x99 / QSR 0x92. `/var/local/diag.on` still gates it; without it `wlan_pd` is never spawned.
+  Also `wlfw.c` falls back to `bdwlan.bin` when the board's `bdwlan.bXX` is missing (sweet board 0 -> no
+  `bdwlan.b00`; a copy of `bdwlan.bin` was installed as `.b00` for the first radio test).
+
 Build: workflow `sweet-wifi-0239` (`.github/workflows/wifi-0239.yml`, manual dispatch). Tested 2026-11-09: Wi-Fi
 list instant after the radio warms up, SIM works (binary sha256 5eb59683...).
 
