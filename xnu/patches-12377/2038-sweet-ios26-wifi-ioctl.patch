@@ -1,0 +1,96 @@
+--- a/bsd/dev/redwood_apple80211.c	2026-12-23 17:46:18.765889343 +0300
++++ b/bsd/dev/redwood_apple80211.c	2026-12-23 17:46:18.782228609 +0300
+@@ -324,6 +324,11 @@
+ 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
+ 		request->req_val = 1;
+ 		return 0;
++	case 51: {                              /* 2038: iOS 26 COUNTRY_CODE is a bare char[3] (bergamota 1101) */
++		static const char country[3] = { 'T', 'R', '\0' };
++
++		return give(request, country, sizeof(country));
++	}
+ 	case 27:
+ 	case 254: {                             /* the channels the radio may tune to */
+ 		struct apple80211_channels *answer;
+@@ -462,15 +467,23 @@
+ 	unsigned unknown = 0;
+ 	int error;
+ 
+-	if (request->req_len != sizeof(*asked)) {
++	/*
++	 * 2038: iOS 26 wifid sends 5528 bytes, 72 more than the 16.5 struct (5456): the channel table grew
++	 * (400 -> 406 channels, 12 bytes each), the fields after it keep their +72 shift. We do not need
++	 * its channel list: ask the radio for every channel, as when channel_count says so.
++	 */
++	uint32_t alen = request->req_len;
++	bool v26 = alen == sizeof(*asked) + 72;
++
++	if (alen != sizeof(*asked) && !v26) {
+ 		return EINVAL;
+ 	}
+ 	if (!redwood_sta_present()) {
+ 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
+ 	}
+-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
++	asked = kalloc_data(alen, Z_WAITOK | Z_ZERO);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
++	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, alen)) != 0) {
+ 		error = asked == NULL || what == NULL ? ENOMEM : error;
+ 		goto out;
+ 	}
+@@ -480,20 +493,22 @@
+ 	}
+ 	what->passive = asked->scan_type == 2;
+ 	what->dwell_ms = asked->dwell_ms;
+-	/* (more channels than there is room to name: every channel) */
+-	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
+-		unsigned frequency = channel_frequency(&asked->channels[i]);
+-
+-		if (frequency != 0) {
+-			what->frequencies[what->frequency_count++] = (uint16_t)frequency;
+-		} else {
+-			unknown++;
++	/* (more channels than there is room to name: every channel). v26: leave frequency_count 0 = every channel. */
++	if (!v26) {
++		for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
++			unsigned frequency = channel_frequency(&asked->channels[i]);
++
++			if (frequency != 0) {
++				what->frequencies[what->frequency_count++] = (uint16_t)frequency;
++			} else {
++				unknown++;
++			}
+ 		}
+ 	}
+-	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
+-	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
+-	    asked->name_count, asked->flags);
+-	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
++	snprintf(said, said_size, " (a scan%s: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
++	    "%u more names)", v26 ? " v26" : "", asked->scan_type, v26 ? 0U : asked->channel_count, unknown, asked->dwell_ms,
++	    asked->ssid_length, v26 ? 0U : asked->name_count);
++	if (!v26 && asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
+ 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
+ 	} else {
+ 		lck_mtx_lock(&apple80211_lock);
+@@ -503,7 +518,7 @@
+ 	}
+ out:
+ 	if (asked != NULL) {
+-		kfree_data(asked, sizeof(*asked));
++		kfree_data(asked, alen);
+ 	}
+ 	if (what != NULL) {
+ 		kfree_data(what, sizeof(*what));
+@@ -590,7 +605,9 @@
+ 	case 10:
+ 		return set_scan(request, said, said_size);
+ 	default:
+-		return EOPNOTSUPP;
++		/* 2038: iOS 26 wifid sets new boolean options (e.g. 483 = APP_REPORT, 1 byte); accept and ignore them.
++		 * (bergamota 1101 did the same for the stand-in.) */
++		return 0;
+ 	}
+ }
+ 
