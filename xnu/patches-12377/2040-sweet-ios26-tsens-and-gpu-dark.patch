@@ -1,0 +1,124 @@
+diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
+index 5c8df9d..de5bcf8 100644
+--- a/bsd/dev/sweet_dark.c
++++ b/bsd/dev/sweet_dark.c
+@@ -28,6 +28,8 @@
+ void sweet_dark_set(int dark);
+ void sweet_dark_sleep(uint32_t ms);
+ extern void sweet_cpufreq_dark(int dark);   /* iokit/Kernel/arm/SweetCPU.cpp */
++extern void sweet_gpu_dark(int dark);       /* bsd/dev/sweet_gpu.c */
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ int sweet_display_dark;                 /* 1 while the display is off (and sweetdark=1) */
+ const uint32_t sweet_dark_usb_ms = 20;
+@@ -41,6 +43,57 @@ static unsigned sweet_dark_cycles;
+ SYSCTL_INT(_kern, OID_AUTO, sweet_display_dark, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_display_dark, 0,
+     "SWEET: display off, kernel pollers slowed (0200)");
+ 
++/* 2040: SM7150 TSENS0 (0x0c263000) live temperature readout in decidegrees C (0.1 C).
++ * Sensors 1..12 = CPU0/CPU1/CPUSS, sensors 13..14 = GPUSS0/GPUSS1. */
++static vm_offset_t sweet_tsens0_va;
++
++static int
++sweet_tsens0_read_max_dc(unsigned first, unsigned last)
++{
++	if (!sweet_tsens0_va) {
++		sweet_tsens0_va = ml_io_map(0x0c263000u, 0x200u);
++		if (!sweet_tsens0_va) {
++			return -999;
++		}
++	}
++	int best = -999;
++	for (unsigned i = first; i <= last && i < 15; i++) {
++		uint32_t v = *(volatile uint32_t *)(sweet_tsens0_va + 0xa0u + 4u * i);
++		if (!(v & (1u << 21))) {
++			continue;
++		}
++		int32_t dc = (int32_t)(v & 0xfffu);
++		if (dc & 0x800) {
++			dc |= ~0xfff;
++		}
++		if (dc > best) {
++			best = dc;
++		}
++	}
++	return best;
++}
++
++static int
++sysctl_sweet_temp_soc SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val = sweet_tsens0_read_max_dc(1, 12);
++	return sysctl_io_number(req, val, sizeof(val), &val, NULL);
++}
++
++static int
++sysctl_sweet_temp_gpu SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val = sweet_tsens0_read_max_dc(13, 14);
++	return sysctl_io_number(req, val, sizeof(val), &val, NULL);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_temp_soc_dc, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_temp_soc, "I", "SWEET: SM7150 TSENS0 CPU max temp in 0.1 C (2040)");
++SYSCTL_PROC(_kern, OID_AUTO, sweet_temp_gpu_dc, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_temp_gpu, "I", "SWEET: SM7150 TSENS0 GPU max temp in 0.1 C (2040)");
++
+ void
+ sweet_dark_set(int dark)
+ {
+@@ -62,6 +115,7 @@ sweet_dark_set(int dark)
+ 	}
+ 	if (sweet_dark_clk) {
+ 		sweet_cpufreq_dark(dark);
++		sweet_gpu_dark(dark);
+ 	}
+ 	if (dark) {
+ 		sweet_dark_cycles++;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 638a4d5..3baa74f 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -330,6 +330,29 @@ sweet_gpu_clock_regs(const char *tag)
+ 	    (cfg >> 8) & 7, cfg & 0x1f, sweet_gpucc_read(0x1024), sweet_gpucc_read(0x1028));
+ }
+ 
++static vm_offset_t sweet_gpu_dcvs_gmu;
++static unsigned sweet_gpu_dcvs_top;
++static int sweet_gpu_dark_en = -1;
++
++void sweet_gpu_dark(int dark);
++void
++sweet_gpu_dark(int dark)
++{
++	if (sweet_gpu_dark_en < 0) {
++		int en = 1;
++		(void)PE_parse_boot_argn("sweetgpudark", &en, sizeof(en));
++		sweet_gpu_dark_en = en != 0;
++	}
++	if (!sweet_gpu_dark_en || !sweet_gpu_dcvs_gmu || sweet_gpu_dcvs_top < 2) {
++		return;
++	}
++	const struct a618_io gmu_io = {(void *)sweet_gpu_dcvs_gmu,
++	    sweet_adreno_read, sweet_adreno_write, sweet_adreno_delay};
++	const unsigned target = dark ? 1u : sweet_gpu_dcvs_top;
++	int err = a618_gmu_dcvs(&gmu_io, target);
++	printf("SWEET ADRENO: dark=%d DCVS idx=%u -> errno=%d\n", dark, target, err);
++}
++
+ static void
+ sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
+ {
+@@ -364,6 +387,10 @@ sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
+ 		printf("SWEET ADRENO: DCVS restore index 1 errno=%d measured=%u kHz\n",
+ 		    back, sweet_gpu_measure_khz(core));
+ 	}
++	if (!error) {
++		sweet_gpu_dcvs_gmu = gmu;
++		sweet_gpu_dcvs_top = top + 1;
++	}
+ }
+ 
+ static int
