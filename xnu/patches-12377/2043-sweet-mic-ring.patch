@@ -1,0 +1,72 @@
+diff --git a/bsd/dev/sweet_pcm_dev.c b/bsd/dev/sweet_pcm_dev.c
+index 1798711..0f7dc07 100644
+--- a/bsd/dev/sweet_pcm_dev.c
++++ b/bsd/dev/sweet_pcm_dev.c
+@@ -22,6 +22,9 @@ static LCK_MTX_DECLARE(pcm_ring_lock,&pcm_ring_group);
+ static struct sweet_pcm_ring pcm_ring;
+ static struct sweet_audio_volume pcm_volume;
+ static int pcm_reader;
++/* 2043: mono 48k/s16 mic ring: /dev/sweet-mic (minor 2, HAL reader) <- /dev/sweet-mic-in (minor 3, root writer) */
++static uint8_t mic_buf[16384];
++static unsigned mic_rd, mic_wr;
+ static bool pcm_dev_started;
+ void sweet_pcm_dev_init(void);
+ static int pcm_dev_open(dev_t d __unused,int flags,int t __unused,struct proc *p)
+@@ -29,6 +32,8 @@ static int pcm_dev_open(dev_t d __unused,int flags,int t __unused,struct proc *p
+  /* Separate vnodes: XNU calls d_close only on the last reference.
+   * HAL writers must not keep a dead reader's ownership alive. */
+  if(minor(d)==0)return (flags&FREAD)?ENXIO:0;
++ if(minor(d)==2)return (flags&FWRITE)?ENXIO:0;
++ if(minor(d)==3){if((flags&FREAD) || !kauth_cred_issuser(kauth_cred_get()))return EPERM;return 0;}
+  if(minor(d)!=1 || (flags&FWRITE) || !(flags&FREAD))return ENXIO;
+  if(!p)return EPERM;
+  if(!kauth_cred_issuser(kauth_cred_get()))return EPERM;
+@@ -42,6 +47,21 @@ static int pcm_dev_close(dev_t d __unused,int flags,int t __unused,struct proc *
+ }
+ static int pcm_dev_write(dev_t d __unused,struct uio *uio,int f __unused)
+ {
++ if(minor(d)==3){
++  uint8_t b[1920];int e=0;
++  while(uio_resid(uio)>0){
++   unsigned n=(unsigned)MIN(uio_resid(uio),(user_ssize_t)sizeof b);
++   e=uiomove((caddr_t)b,(int)n,uio);if(e)break;
++   lck_mtx_lock(&pcm_ring_lock);
++   for(unsigned i=0;i<n;i++){
++    unsigned next=(mic_wr+1u)%sizeof(mic_buf);
++    if(next==mic_rd)mic_rd=(mic_rd+2u)%sizeof(mic_buf);
++    mic_buf[mic_wr]=b[i];mic_wr=next;
++   }
++   lck_mtx_unlock(&pcm_ring_lock);
++  }
++  return e;
++ }
+  if(minor(d)!=0)return ENXIO;
+  if(uio_resid(uio)&3)return EINVAL;
+  uint8_t b[1920];int e=0;
+@@ -56,6 +76,16 @@ static int pcm_dev_write(dev_t d __unused,struct uio *uio,int f __unused)
+ }
+ static int pcm_dev_read(dev_t d __unused,struct uio *uio,int f __unused)
+ {
++ if(minor(d)==2){
++  if(!uio_resid(uio))return 0;
++  uint8_t b[1920];unsigned want=(unsigned)MIN(uio_resid(uio),(user_ssize_t)sizeof b);
++  unsigned got=0;
++  lck_mtx_lock(&pcm_ring_lock);
++  while(got<want && mic_rd!=mic_wr){b[got++]=mic_buf[mic_rd];mic_rd=(mic_rd+1u)%sizeof(mic_buf);}
++  lck_mtx_unlock(&pcm_ring_lock);
++  if(!got)return EWOULDBLOCK;
++  return uiomove((caddr_t)b,(int)got,uio);
++ }
+  if(minor(d)!=1)return ENXIO;
+  if(!uio_resid(uio))return 0;
+  if(uio_resid(uio)<4 || (uio_resid(uio)&3))return EINVAL;
+@@ -92,6 +122,8 @@ void sweet_pcm_dev_init(void)
+  if(!devfs_make_node(makedev(major,1),DEVFS_CHAR,UID_ROOT,GID_WHEEL,0600,"sweet-pcm")){
+   printf("SWEET PCM: reader device creation failed\n");return;
+  }
+- printf("SWEET PCM: /dev/sweet-audio writer and /dev/sweet-pcm reader ready; stereo48k/s16\n");
++ (void)devfs_make_node(makedev(major,2),DEVFS_CHAR,UID_ROOT,GID_WHEEL,0444,"sweet-mic");
++ (void)devfs_make_node(makedev(major,3),DEVFS_CHAR,UID_ROOT,GID_WHEEL,0600,"sweet-mic-in");
++ printf("SWEET PCM: /dev/sweet-audio+/dev/sweet-pcm (stereo48k/s16) and /dev/sweet-mic+/dev/sweet-mic-in (mono48k/s16) ready\n");
+ }
+ #endif

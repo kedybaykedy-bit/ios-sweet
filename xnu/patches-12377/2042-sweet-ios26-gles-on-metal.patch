@@ -1,0 +1,24 @@
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 070b6d4..5605464 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -67,6 +67,8 @@ bool extra_client(const char *name)
+  int who=1;PE_parse_boot_argn("sweetm2who",&who,sizeof(who));
+  for(unsigned i=0;i<sizeof(picked)/sizeof(picked[0]);++i)
+   if((who&(1<<i)) && !strncmp(name,picked[i],16))return true;
++ /* 2042: bit 8 (sweetm2who=0x100) allows any app/game GPU client except iconservicesagent (which stays on software RenderBox). */
++ if((who&0x100) && strncmp(name,"iconservicesagent",16)!=0)return true;
+  return false;
+ }
+ // Release/acquire publishes the completed backend to the framebuffer workloop.
+@@ -610,7 +612,9 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+   const char *plugin=native==1?"SweetNativeMetal":mtl==1?"NativeAdrenoMetal":"SweetMetal2";
+   provider->setProperty("MetalPluginName",plugin);
+   provider->setProperty("MetalPluginClassName",native==1?"SweetNativeMetalDevice":mtl==1?"SweetAdrenoMetalDevice":"SweetMTL2Device");
+-  IOLog("SWEET RENDER: Metal plugin %s selected (sweetmtl=%d sweetnative=%d)\n",plugin,mtl,native);
++  int glonmtl=0;PE_parse_boot_argn("sweetglonmtl",&glonmtl,sizeof(glonmtl));
++  if(glonmtl)provider->setProperty("IOGLESBundleName","AppleMetalGLRenderer");
++  IOLog("SWEET RENDER: Metal plugin %s selected (sweetmtl=%d sweetnative=%d glonmtl=%d)\n",plugin,mtl,native,glonmtl);
+  } else IOLog("SWEET GLES: native A618 transport published; Metal discovery disabled for GLES boot\n");
+  provider->setProperty("model","Adreno 618");
+  provider->setProperty("NativeAdrenoABI",NativeAdrenoAbiVersion,32);
