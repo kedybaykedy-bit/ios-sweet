@@ -1,0 +1,141 @@
+diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
+index de5bcf8..ca1c807 100644
+--- a/bsd/dev/sweet_dark.c
++++ b/bsd/dev/sweet_dark.c
+@@ -29,6 +29,7 @@ void sweet_dark_set(int dark);
+ void sweet_dark_sleep(uint32_t ms);
+ extern void sweet_cpufreq_dark(int dark);   /* iokit/Kernel/arm/SweetCPU.cpp */
+ extern void sweet_gpu_dark(int dark);       /* bsd/dev/sweet_gpu.c */
++extern void sweet_rpmh_ddr_dark(int dark);  /* bsd/dev/sweet_rpmh.c */
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ int sweet_display_dark;                 /* 1 while the display is off (and sweetdark=1) */
+@@ -116,6 +117,7 @@ sweet_dark_set(int dark)
+ 	if (sweet_dark_clk) {
+ 		sweet_cpufreq_dark(dark);
+ 		sweet_gpu_dark(dark);
++		sweet_rpmh_ddr_dark(dark);
+ 	}
+ 	if (dark) {
+ 		sweet_dark_cycles++;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 3baa74f..7bd90a1 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -29,6 +29,7 @@ extern int sweet_rpmh_arc_probe(const char *res);
+ extern int sweet_rpmh_arc_read(const char *res);
+ extern int sweet_rpmh_arc_require(const char *res, unsigned minimum);
+ extern int sweet_rpmh_arc_raise(const char *res, unsigned target_vlvl);
++extern int sweet_rpmh_arc_set(const char *res, unsigned target_vlvl);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_adreno_level_vote(unsigned level, uint32_t *vote, unsigned *mx_level);
+ void sweet_gpu_probe(void);
+@@ -332,6 +333,7 @@ sweet_gpu_clock_regs(const char *tag)
+ 
+ static vm_offset_t sweet_gpu_dcvs_gmu;
+ static unsigned sweet_gpu_dcvs_top;
++static unsigned sweet_gpu_top_gfx_vlvl, sweet_gpu_low_gfx_vlvl;
+ static int sweet_gpu_dark_en = -1;
+ 
+ void sweet_gpu_dark(int dark);
+@@ -348,8 +350,14 @@ sweet_gpu_dark(int dark)
+ 	}
+ 	const struct a618_io gmu_io = {(void *)sweet_gpu_dcvs_gmu,
+ 	    sweet_adreno_read, sweet_adreno_write, sweet_adreno_delay};
++	if (!dark && sweet_gpu_top_gfx_vlvl) {
++		(void)sweet_rpmh_arc_set("gfx.lvl", sweet_gpu_top_gfx_vlvl);
++	}
+ 	const unsigned target = dark ? 1u : sweet_gpu_dcvs_top;
+ 	int err = a618_gmu_dcvs(&gmu_io, target);
++	if (dark && !err && sweet_gpu_low_gfx_vlvl) {
++		(void)sweet_rpmh_arc_set("gfx.lvl", sweet_gpu_low_gfx_vlvl);
++	}
+ 	printf("SWEET ADRENO: dark=%d DCVS idx=%u -> errno=%d\n", dark, target, err);
+ }
+ 
+@@ -390,6 +398,8 @@ sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
+ 	if (!error) {
+ 		sweet_gpu_dcvs_gmu = gmu;
+ 		sweet_gpu_dcvs_top = top + 1;
++		sweet_gpu_top_gfx_vlvl = gfx_vlvl;
++		sweet_gpu_low_gfx_vlvl = (a618_gpu_levels[0].vote >> 16) + 1;
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -1120,6 +1120,73 @@ sweet_rpmh_ddr_raise(void)
+ 	const int acv = sweet_rpmh_bcm_vote("ACV", 0, 8);
+ 	printf("SWEET DDR: memory bandwidth vote %u: MC0 %d, SH0 %d, ACV %d\n", vote, mc0, sh0, acv);
+ }
++
++/*
++ * 2041: set gfx.lvl ARC floor (both up and down) for display-dark GPU power saving.
++ */
++int sweet_rpmh_arc_set(const char *res, unsigned target_vlvl);
++int
++sweet_rpmh_arc_set(const char *res, unsigned target_vlvl)
++{
++	if (!res || strcmp(res, "gfx.lvl") != 0 || target_vlvl == 0) {
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = EIO;
++	struct rh_res found = {0};
++	uint32_t level[RH_ARC_MAX_LEVELS] = {0};
++	unsigned count = 0;
++	uint32_t before = 0xffffffffu;
++	unsigned selector = 0;
++	if (rh_poisoned || !rh_touch_ready) {
++		error = rh_poisoned ? EIO : EAGAIN;
++		goto out;
++	}
++	error = rh_arc_read_locked(res, &found, level, &count, &before);
++	if (error || before >= count) {
++		error = error ? error : EINVAL;
++		goto out;
++	}
++	for (selector = 0; selector < count; ++selector) {
++		if (level[selector] >= target_vlvl) {
++			break;
++		}
++	}
++	if (selector == 0 || selector >= count) {
++		error = ERANGE;
++		goto out;
++	}
++	if (selector == before) {
++		error = 0;
++		goto out;
++	}
++	{
++		const uint32_t offset = 0;
++		const uint32_t value = selector;
++		error = rh_send_cmds(res, found.addr, 3u, &offset, &value, 1, RH_ARC_TIMEOUT_US, NULL);
++	}
++out:
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
++void sweet_rpmh_ddr_dark(int dark);
++void
++sweet_rpmh_ddr_dark(int dark)
++{
++	uint32_t en = 1, on = 1, vote = 0x3fff;
++	PE_parse_boot_argn("sweetddrdark", &en, sizeof(en));
++	PE_parse_boot_argn("sweetddr", &on, sizeof(on));
++	PE_parse_boot_argn("sweetddrvote", &vote, sizeof(vote));
++	if (!en || !on || vote == 0 || vote > 0x3fff) {
++		return;
++	}
++	uint32_t v = dark ? 1u : vote;
++	(void)sweet_rpmh_bcm_vote("MC0", v, v);
++	(void)sweet_rpmh_bcm_vote("SH0", v, v);
++}
+ #endif
+ 
+ /*
