@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Neon <neon@sweet.local>
+Date: Fri, 25 Dec 2026 18:30:00 +0300
+Subject: [PATCH] xnu 2044: allow SM7150 camera IFE SMMU SIDs and MM0/ldoc3 RPMh votes
+
+- bsd/dev/sweet_pmem.c: permit SM7150 msm_cam_smmu_ife SIDs (0x800..0xdff)
+  in PMEM_SMMU alongside ADSP 0x1b20..0x1b2f.
+- bsd/dev/sweet_rpmh.c: permit MM0 BCM vote (MMNOC for gcc_camera_hf/sf_axi)
+  and ldoc3 (MIPI CSI 1.2V) in PMEM_RPMH / sweet_rpmh_bcm_vote.
+---
+ bsd/dev/sweet_pmem.c |  5 +++--
+ bsd/dev/sweet_rpmh.c | 11 +++++++++--
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index 1111111..2222222 100644
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -579,8 +579,9 @@ pm_smmu(struct pmem_smmu *q)
+ 	for (uint32_t k = 0; k < q->nsid; k++) {
+ 		/* the audio DSP's streams only (stock DT: audio-ion 0x1b21, fastrpc cbs 0x1b23-0x1b28, usb audio 0x1b2f) */
+-		if ((q->sid[k] & ~0xfu) != 0x1b20) {
+-			printf("SWEET SMMU: refused SID %#x (only the ADSP's 0x1b20-0x1b2f)\n", q->sid[k]);
++		const bool is_adsp = (q->sid[k] & ~0xfu) == 0x1b20;
++		const bool is_cam  = (q->sid[k] & ~0x5ffu) == 0x800; /* 2044: msm_cam_smmu_ife 0x800..0xdff */
++		if (!is_adsp && !is_cam) {
++			printf("SWEET SMMU: refused SID %#x (only ADSP 0x1b20-0x1b2f or CAM 0x800-0xdff)\n", q->sid[k]);
+ 			return EPERM;
+ 		}
+ 	}
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 1111111..2222222 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -750,10 +750,15 @@ int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const
+ int
+ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values)
+ {
++	extern int sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y);
+ 	static const struct { const char *name; unsigned min_mv, max_mv; } rails[] = {
+ 		{ "ldoa9", 624, 760 }, { "ldoc1", 1616, 1984 }, { "ldoc2", 1200, 1352 }, { "ldoc10", 3200, 3312 },
++		{ "ldoc3", 1144, 1256 }, /* 2044: mipi-csi-vdd 1.2V */
+ 	};
+ 	if (!res || !offsets || !values || n == 0 || n > 4) {
+ 		return EINVAL;
+ 	}
++	if (!strcmp(res, "MM0") && n == 1 && offsets[0] == 0) {
++		return sweet_rpmh_bcm_vote("MM0", (values[0] >> 14) & 0x3fffu, values[0] & 0x3fffu);
++	}
+ 	int rail = -1;
+ 	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); ++i) {
+ 		if (!strcmp(res, rails[i].name)) {
+@@ -820,7 +825,7 @@ int sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y);
+ int
+ sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ {
+-	/* SN15/CN0: the apps SMMU's path (0149, tiny votes); MC0/SH0/ACV: the memory (0169); SN11/SN0: the IPA's path to DDR (0192) */
+-	const bool memory = res && (!strcmp(res, "MC0") || !strcmp(res, "SH0") || !strcmp(res, "ACV"));
++	/* SN15/CN0: apps SMMU; MC0/SH0/ACV: DDR; MM0: MMNOC camera AXI (2044); SN11/SN0: IPA */
++	const bool memory = res && (!strcmp(res, "MC0") || !strcmp(res, "SH0") || !strcmp(res, "ACV") || !strcmp(res, "MM0"));
+ 	if (!res || (strcmp(res, "SN15") && strcmp(res, "CN0") && strcmp(res, "SN11") && strcmp(res, "SN0") && !memory) ||
+ 	    x > (memory ? 0x3fffu : 16u) || y > (memory ? 0x3fffu : 16u) || (!x && !y)) {
+ 		return EPERM;
+-- 
+2.45.0
