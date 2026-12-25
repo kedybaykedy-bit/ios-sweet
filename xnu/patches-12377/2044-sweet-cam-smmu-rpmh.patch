@@ -32,11 +32,15 @@ diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
 index 1111111..2222222 100644
 --- a/bsd/dev/sweet_rpmh.c
 +++ b/bsd/dev/sweet_rpmh.c
-@@ -750,10 +750,15 @@ int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const
+@@ -746,14 +746,19 @@ out:
+ 	return error;
+ }
+ 
++int sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y);
+ int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
  int
  sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values)
  {
-+	extern int sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y);
  	static const struct { const char *name; unsigned min_mv, max_mv; } rails[] = {
  		{ "ldoa9", 624, 760 }, { "ldoc1", 1616, 1984 }, { "ldoc2", 1200, 1352 }, { "ldoc10", 3200, 3312 },
 +		{ "ldoc3", 1144, 1256 }, /* 2044: mipi-csi-vdd 1.2V */
