@@ -1,4 +1,30 @@
-# ios-sweet
+# Honeycrisp 🍎🍯
+
+**Bare-metal Apple iOS 26.6.2 (XNU) on Xiaomi Redmi Note 10 Pro (`sweet`) — with Dual Hardware Cameras, Stock Apple `Camera.app`, System Microphone, Wi-Fi, GPS, Torch & Adreno 618 Metal GPU.**
+
+> Forked from and built on top of [`DC28088/ios-sweet`](https://github.com/DC28088/ios-sweet). All credit for the foundational XNU SM7150 bring-up, Adreno 618 Native Metal driver, ADSP audio, and WCN3990 Wi-Fi/BT goes to upstream `ios-sweet`.
+
+This fork upgrades the device to **iOS 26.6.2 (23G90, iPhone 11 / `iPhone12,1` / `N104` userland with Liquid Glass UI)** on XNU-12377 (Kernel 2044) and adds **full bare-metal Qualcomm CAMSS dual-camera support wired directly into iOS `AVFoundation`, `AVCaptureVideoPreviewLayer`, and stock Apple `Camera.app`**, plus a working system **CoreAudio microphone (`HPMic`)**, **AMOLED punch-hole camera light shield**, **Control Center Torch**, and **GPS**.
+
+> Experimental research bring-up, not a daily-driver phone OS. No Apple IPSW, dyld shared cache, or proprietary Qualcomm firmware blobs are distributed in this repository.
+
+## Honeycrisp Highlights (New on top of `ios-sweet`)
+
+| Area | Status & Details |
+| --- | --- |
+| **iOS 26.6.2 + Liquid Glass** | Runs `iPhone12,1` (iPhone 11, 828×1792) iOS 26.6.2 userland with Adreno 618 Native Metal, GLES-on-Metal, and Liquid Glass UI |
+| **Dual Hardware Cameras (Bare-Metal CAMSS)** | Direct `/dev/pmem` Qualcomm SM7150 `CCI` + `CSIPHY0/1` + `CSID_LITE0` + `VFE_LITE0` + RPMh `MM0`/`ldoc3` bring-up (`userspace/camera/sweet_camd.c`): **Front 16MP Sony IMX471** (4-lane D-PHY, full 4:3 FOV, 4× on-sensor 10-bit gain + chroma-only denoise) & **Rear 108MP Samsung S5KHM2** (3-trio C-PHY, full 4:3 FOV) |
+| **System-Wide `AVFoundation` & `AVCaptureVideoPreviewLayer`** | `userspace/camera/sweet_cam_hook.m` injects both cameras into `cameracaptured` via `CMIOExtensionDiscoverySession`, replaces AppleM2Scaler `-16401` with a software `BWPixelTransferNode` scaler/rotator, fixes VideoToolbox `FigGetAlignmentForIOSurfaceOutputToDisplayService` (`NSNumber objectForKey:`), and wires `BWImageQueueSinkNode` (`CAImageQueue`) + `CVPixelBufferPool` |
+| **Stock Apple `Camera.app`** | `userspace/camera/sweet_camera_hook.m` enables live Front & Rear camera preview, 4:3 FOV, proper orientation/mirroring, and green privacy dot 🟢 in stock iOS 26 `Camera.app` |
+| **Native `SweetCamera.app`** | `userspace/camera/SweetCamera.m` — lightweight standalone dual-camera app with Photos library saving & Torch toggle |
+| **AMOLED Punch-Hole Light Shield** | `userspace/torch/sweet_torch_hook.m` renders a pure `#000000` OLED ring around the front punch-hole whenever the front camera streams, eliminating screen backlight bleed into IMX471 |
+| **System Microphone (`HPMic`)** | `userspace/audio/sweet_audio_plugin_hpmic.c` + `sweet_swr_mic.c` — working CoreAudio HAL capture via `/dev/sweet-mic` (verified in Voice Memos) |
+| **Torch & GPS** | `userspace/torch/sweet_torchd.c` (PM6150L flash LED hooked to Control Center) and `sweet-gpsd` + `userspace/tools/sweet_noari.m` |
+| **Tooling** | `tools/fix_macho.py` (16KB `__LINKEDIT.vmsize` alignment + page-0 SHA256 fix for `lld -Wl,-adhoc_codesign` dylibs on iOS 26) & `tools/install_ipa.sh` |
+
+---
+
+## Upstream `ios-sweet` Baseline
 
 **Apple's iOS 16 running on a Redmi Note 10 Pro.**
 
